@@ -25,12 +25,15 @@ from pdfguard._footprint import footprint
 from pdfguard._wire import PDF, PDFIUM, READER, Channel
 
 if TYPE_CHECKING:
+    import numpy
+    from PIL import Image
     from pypdfium2 import PdfDocument
 
 type Color = Literal["gray", "rgb"]
 
 MIB = 2**20
 CHANNELS = {"gray": 1, "rgb": 3}
+MODES = {"gray": "L", "rgb": "RGB"}  # Pillow's, by color
 POLL_S = 0.02  # between looks at a busy worker's memory and deadline
 
 
@@ -121,12 +124,28 @@ LOST = "the object was in a worker that is gone; get it again from the document"
 class Bitmap:
     """A page drawn on white: `height` rows of `width` pixels, top row first,
     with no padding between rows. A "gray" pixel is one byte; an "rgb" pixel is
-    three, red first."""
+    three, red first. `to_pil` and `to_numpy` are pypdfium2's bitmap's, and
+    need Pillow and numpy."""
 
     width: int
     height: int
     color: Color
     data: bytes = field(repr=False)
+
+    def to_pil(self) -> "Image.Image":
+        """The bitmap as a Pillow image, in mode "L" or "RGB"."""
+        from PIL import Image
+
+        return Image.frombytes(MODES[self.color], (self.width, self.height), self.data)
+
+    def to_numpy(self) -> "numpy.ndarray":
+        """The bitmap as a numpy array of `height` rows of `width` pixels, each of
+        three values for "rgb". The array reads `data` in place, and so is read-only."""
+        import numpy
+
+        channels = CHANNELS[self.color]
+        shape = (self.height, self.width) if channels == 1 else (self.height, self.width, channels)
+        return numpy.frombuffer(self.data, numpy.uint8).reshape(shape)
 
 
 class _Stopped(Exception):
@@ -222,9 +241,12 @@ class _Resources:
         self.worker: _WorkerProcess | None = None
         self.segment: SharedMemory | None = None  # where the worker draws bitmaps
         self.closed = False
+        self.pid = os.getpid()  # the process they belong to: a forked one has only copies of them
 
     def close(self) -> None:
         self.closed = True
+        if os.getpid() != self.pid:
+            return  # the worker and the segment are the parent's, which goes on using them
         if self.worker is not None:
             self.worker.kill()
             self.worker = None
@@ -345,18 +367,40 @@ class _Reply(pickle.Unpickler):
         return self.document._holds(*pid)
 
 
+class Guard:
+    """pdfguard's own reading of a document, `Document.guard`: the same
+    `text` and `render` as the document's."""
+
+    __slots__ = ("_document",)
+
+    def __init__(self, document: "Document") -> None:
+        self._document = document
+
+    def text(self, index: int) -> str:
+        """The page's text, as `Document.text` gives it."""
+        return self._document.text(index)
+
+    def render(
+        self, index: int, *, dpi: float | None = None, max_edge: int | None = None, color: Color = "gray"
+    ) -> Bitmap:
+        """The page as a bitmap, as `Document.render` draws it."""
+        return self._document.render(index, dpi=dpi, max_edge=max_edge, color=color)
+
+
 class Document:
     """An open PDF, read through a worker process of its own.
 
-    `text` and `render` are pdfguard's own: they take a page's index, and
-    work whatever became of the worker before. `pdf` is the document as
-    pypdfium2 has it, for everything else.
+    `guard` holds pdfguard's own `text` and `render`, which are also the
+    document's: they take a page's index, and work whatever became of the
+    worker before. `pdf` is the document as pypdfium2 has it, for everything
+    else.
 
     Every call that reaches the worker raises a `PdfError` when the document
     or page cannot be read within the limits; the document stays usable, and
     the next call starts a fresh worker if the last one was lost. Pages are
     numbered from 0. A document may be shared between threads, which take
-    turns.
+    turns, but not with a process forked after it was opened: there every
+    call raises RuntimeError.
     """
 
     def __init__(self, path: str | os.PathLike[str], *, password: str | None = None, limits: Limits | None = None):
@@ -403,6 +447,11 @@ class Document:
         """The process ID of the worker now serving this document, or None between workers."""
         worker = self._resources.worker
         return None if worker is None else worker.process.pid
+
+    @property
+    def guard(self) -> Guard:
+        """pdfguard's own `text` and `render`, beside pypdfium2's API in `pdf`."""
+        return Guard(self)
 
     @property
     def pdf(self) -> "PdfDocument":
@@ -520,6 +569,9 @@ class Document:
         resources = self._resources
         if resources.closed:
             raise ValueError("the document is closed")
+        if os.getpid() != resources.pid:
+            # Its worker and the pipe to it are the parent's, which would read the replies meant for this process.
+            raise RuntimeError("the document was opened in the process this one was forked from: open it again here")
         while self._dropped:
             generation, handle = self._dropped.popleft()
             if generation == self._generation:

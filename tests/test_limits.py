@@ -68,12 +68,15 @@ def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> N
         thread = threading.Thread(target=render)
         thread.start()
         time.sleep(0.3)  # into the render
-        os.kill(worker, signal.SIGSEGV)
+        # Killed, not segfaulted: a SIGSEGV would have macOS file a crash report for each run.
+        # Windows has no SIGKILL, and ends the process for any signal it is given.
+        stop = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
+        os.kill(worker, stop)
         thread.join()
         (failure,) = failures
         assert isinstance(failure, pdfguard.Crashed)
         # Windows has no signals: os.kill ends the process with the signal's number as its exit status.
-        assert ("exited with status 11" if sys.platform == "win32" else "SIGSEGV") in str(failure)
+        assert (f"exited with status {int(stop)}" if sys.platform == "win32" else "SIGKILL") in str(failure)
         assert document.text(1) == "After"
 
 
@@ -129,6 +132,24 @@ def test_closing_a_document_ends_its_worker(pdf: Pdfs) -> None:
     assert wait_until(lambda: footprint(worker) == 0, seconds=1)
     with pytest.raises(ValueError):
         document.text(0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
+def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("drawing")) as document:
+        document.render(0)  # the bitmaps' shared memory, which the child must not remove
+        child = os.fork()
+        if child == 0:
+            try:
+                document.text(0)
+            except RuntimeError:
+                document.close()
+                os._exit(0)
+            finally:
+                os._exit(1)  # read, or failed some other way
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert document.render(0, dpi=144).width == 200  # a new segment, in place of the first
 
 
 def test_a_worker_over_the_recycle_threshold_is_replaced_between_calls(pdf: Pdfs) -> None:

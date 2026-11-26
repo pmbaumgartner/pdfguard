@@ -12,7 +12,7 @@ Pdfs = Callable[[str], Path]
 
 def test_text_is_the_pages_own(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report")) as document:
-        assert [document.text(index) for index in range(len(document))] == [
+        assert [document.guard.text(index) for index in range(len(document))] == [
             "Page one of the report",
             "Page two of the report",
             "Page three of the report",
@@ -31,11 +31,13 @@ def test_gray_rows_are_packed_and_top_first(pdf: Pdfs) -> None:
     assert pixel(10, 10) == pixel(10, 40) == 0  # the black half
     assert pixel(75, 40) == 255  # blank, below the red quarter
     assert 0 < pixel(75, 10) < 255  # red, in gray
+    assert bitmap.to_numpy().shape == (50, 101)
+    assert bitmap.to_numpy()[10, 75] == bitmap.to_pil().getpixel((75, 10)) == pixel(75, 10)
 
 
 def test_rgb_pixels_are_red_green_blue(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("drawing")) as document:
-        bitmap = document.render(0, dpi=72, color="rgb")
+        bitmap = document.guard.render(0, dpi=72, color="rgb")
     assert (bitmap.width, bitmap.height) == (100, 50)
 
     def pixel(x: int, y: int) -> tuple[int, ...]:
@@ -45,6 +47,8 @@ def test_rgb_pixels_are_red_green_blue(pdf: Pdfs) -> None:
     assert pixel(75, 10) == (255, 0, 0)
     assert pixel(10, 10) == (0, 0, 0)
     assert pixel(75, 40) == (255, 255, 255)
+    assert bitmap.to_numpy()[10, 75].tolist() == [255, 0, 0]
+    assert bitmap.to_pil().getpixel((75, 10)) == (255, 0, 0)
 
 
 def test_form_fields_and_annotations_are_drawn(pdf: Pdfs) -> None:
