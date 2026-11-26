@@ -73,7 +73,8 @@ def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> N
         thread.join()
         (failure,) = failures
         assert isinstance(failure, pdfguard.Crashed)
-        assert "SIGSEGV" in str(failure)
+        # Windows has no signals: os.kill ends the process with the signal's number as its exit status.
+        assert ("exited with status 11" if sys.platform == "win32" else "SIGSEGV") in str(failure)
         assert document.text(1) == "After"
 
 

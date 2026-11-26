@@ -1,8 +1,10 @@
 """The worker process: the only place PDFium runs.
 
-The calling process starts it as `python -m pdfguard._worker CHANNEL LIVENESS`,
-two inherited file descriptors. It answers one request at a time on CHANNEL, a
-JSON object in and a JSON object out, and holds at most one open document. A
+The calling process starts it as `python -m pdfguard._worker CHANNEL`, an
+inherited file descriptor, or on Windows a handle. It answers one request at a
+time on CHANNEL, a JSON object in and a JSON object out, and holds at most one
+open document. Its standard input is a pipe that carries nothing, and whose end
+says the calling process is gone. A
 reply `{"error": kind, "detail": text}` is a failure of the document or page.
 Any other exception ends the process, which the calling process reports as a
 crash.
@@ -17,12 +19,13 @@ import sys
 import threading
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from multiprocessing.connection import Connection
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
+
+from pdfguard._wire import Channel
 
 WHITE = 0xFFFFFFFF
 # Annotations are drawn, as viewers show them. The limited image cache drops
@@ -147,7 +150,7 @@ OPERATIONS = {
 }
 
 
-def serve(channel: Connection) -> None:
+def serve(channel: Channel) -> None:
     """Answer requests until the calling process closes its end."""
     worker = Worker()
     while True:
@@ -165,15 +168,18 @@ def serve(channel: Connection) -> None:
         channel.send_bytes(json.dumps(reply).encode())
 
 
-def end_with_parent(liveness: int) -> None:
+def end_with_parent() -> None:
     """End this process when the calling process is gone, even in the middle of a PDFium call.
 
-    The calling process holds the other end of this pipe and never writes to
-    it, so the read returns only when that end closes. ctypes releases the
-    interpreter lock around a foreign call, so this thread runs during one.
+    The calling process holds the other end of the standard input and never
+    writes to it, so the read returns only when that end closes. ctypes
+    releases the interpreter lock around a foreign call, so this thread runs
+    during one.
     """
-    os.read(liveness, 1)
-    os._exit(0)
+    try:
+        os.read(0, 1)
+    finally:
+        os._exit(0)
 
 
 if __name__ == "__main__":
@@ -181,5 +187,5 @@ if __name__ == "__main__":
     logging.getLogger("pypdfium2").setLevel(logging.ERROR)
     # Ctrl-C reaches every process of the foreground group; the calling process alone ends this one.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    threading.Thread(target=end_with_parent, args=(int(sys.argv[2]),), daemon=True).start()
-    serve(Connection(int(sys.argv[1])))
+    threading.Thread(target=end_with_parent, daemon=True).start()
+    serve(Channel(int(sys.argv[1])))

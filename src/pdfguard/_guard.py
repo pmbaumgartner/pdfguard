@@ -6,21 +6,21 @@ Nothing here imports pypdfium2, so PDFium is never loaded into the calling proce
 import errno
 import json
 import math
+import multiprocessing
 import operator
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
 import time
 import weakref
 from dataclasses import dataclass, field
-from multiprocessing.connection import Connection
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, Literal, Self
 
 from pdfguard._footprint import footprint
+from pdfguard._wire import Channel
 
 type Color = Literal["gray", "rgb"]
 
@@ -143,26 +143,30 @@ class _WorkerProcess:
     """A running worker and the channel to it."""
 
     def __init__(self) -> None:
-        ours, theirs = socket.socketpair()
-        # The worker reads this pipe to learn that the calling process is gone.
-        liveness_read, liveness_write = os.pipe()
+        ours, theirs = multiprocessing.Pipe()
+        handle = theirs.fileno()
+        # -P: the working directory is not a place to import from.
+        command = [sys.executable, "-P", "-m", "pdfguard._worker", str(handle)]
+        # The worker reads its standard input to learn that the calling process
+        # is gone: this process holds the other end and never writes to it.
         try:
-            self.process = subprocess.Popen(
-                # -P: the working directory is not a place to import from.
-                [sys.executable, "-P", "-m", "pdfguard._worker", str(theirs.fileno()), str(liveness_read)],
-                pass_fds=(theirs.fileno(), liveness_read),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-            )
+            if sys.platform == "win32":
+                # Windows hands a child only the handles that are inheritable and listed.
+                os.set_handle_inheritable(handle, True)
+                startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                self.process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, startupinfo=startup
+                )
+            else:
+                self.process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(handle,)
+                )
         except BaseException:
             ours.close()
-            os.close(liveness_write)
             raise
         finally:
             theirs.close()
-            os.close(liveness_read)
-        self.channel = Connection(ours.detach())
-        self.liveness: int | None = liveness_write
+        self.channel: Channel = ours
         self.footprint = 0  # bytes, as last sampled
 
     def request(self, message: dict[str, Any], deadline: float, memory: int) -> dict[str, Any]:
@@ -199,9 +203,8 @@ class _WorkerProcess:
         self.process.kill()
         self.process.wait()
         self.channel.close()
-        if self.liveness is not None:
-            os.close(self.liveness)
-            self.liveness = None
+        assert self.process.stdin is not None  # a pipe, by the way the process was started
+        self.process.stdin.close()
 
 
 class _Resources:

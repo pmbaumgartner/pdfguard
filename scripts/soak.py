@@ -14,7 +14,6 @@ import argparse
 import heapq
 import json
 import os
-import subprocess
 import time
 from collections import Counter
 from collections.abc import Iterator
@@ -22,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 import pdfguard
 from pdfguard._footprint import footprint
@@ -107,7 +108,6 @@ def main() -> None:
             slowest = heapq.nlargest(10, slowest + outcome.timings)
             highest = max(highest, footprint(me))
     seconds = time.perf_counter() - began
-    workers = subprocess.run(["pgrep", "-P", str(me), "-f", "pdfguard._worker"], capture_output=True, text=True)
     print(
         json.dumps(
             {
@@ -116,7 +116,7 @@ def main() -> None:
                 "seconds": round(seconds, 1),
                 "pages_per_second": round(sum(pages.values()) / seconds, 1),
                 "own_memory_mib": {"start": start // MIB, "highest": highest // MIB, "end": footprint(me) // MIB},
-                "workers_left": len(workers.stdout.split()),
+                "workers_left": len(psutil.Process().children()),  # this script starts no other process
                 "slowest": [{"seconds": round(took, 2), "file": file, "page": index} for took, file, index in slowest],
                 "failures": failures,
             },

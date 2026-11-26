@@ -8,8 +8,8 @@ page that takes a minute. pdfguard runs PDFium in a worker process, one for each
 to a time limit and a memory limit. A page that cannot be read within them raises an exception, and the rest
 of the document stays readable.
 
-It gives you page bitmaps, page text and document metadata. It runs on macOS and Linux and needs Python 3.13
-or later.
+It gives you page bitmaps, page text and document metadata. It runs on macOS, Linux and Windows and needs
+Python 3.13 or later.
 
 ```python
 import pdfguard
