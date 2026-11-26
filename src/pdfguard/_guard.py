@@ -145,8 +145,9 @@ class _WorkerProcess:
     def __init__(self) -> None:
         ours, theirs = multiprocessing.Pipe()
         handle = theirs.fileno()
+        python, environment = _python()
         # -P: the working directory is not a place to import from.
-        command = [sys.executable, "-P", "-m", "pdfguard._worker", str(handle)]
+        command = [python, "-P", "-m", "pdfguard._worker", str(handle)]
         # The worker reads its standard input to learn that the calling process
         # is gone: this process holds the other end and never writes to it.
         try:
@@ -155,11 +156,11 @@ class _WorkerProcess:
                 os.set_handle_inheritable(handle, True)
                 startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
                 self.process = subprocess.Popen(
-                    command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, startupinfo=startup
+                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, startupinfo=startup
                 )
             else:
                 self.process = subprocess.Popen(
-                    command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(handle,)
+                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(handle,)
                 )
         except BaseException:
             ours.close()
@@ -411,6 +412,21 @@ class Document:
         if kind == "unreadable":
             raise OSError(reply["errno"] or errno.EIO, reply["detail"], self._path)
         raise {"encrypted": Encrypted, "damaged": Damaged, "text_too_long": TextTooLong}[kind](reply["detail"], page)
+
+
+def _python() -> tuple[str, dict[str, str] | None]:
+    """The interpreter to start a worker with, and the environment to start it
+    in, or None for this process's own.
+
+    In a virtual environment on Windows, sys.executable is a launcher that runs
+    the interpreter as a child of its own: a second process, whose memory the
+    limit would never see. As multiprocessing does there, start the interpreter
+    itself and tell it which environment it belongs to.
+    """
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    if sys.platform == "win32" and os.path.normcase(base) != os.path.normcase(sys.executable):
+        return base, {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+    return sys.executable, None
 
 
 def _pixels(points: tuple[float, float], scale: float, max_pixels: int) -> tuple[int, int]:
