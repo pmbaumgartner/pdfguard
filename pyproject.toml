@@ -1,0 +1,33 @@
+[project]
+name = "pdfguard"
+version = "0.1.0"
+description = "Read PDFs with pypdfium2 in a supervised child process: time and memory limits, and errors instead of crashes"
+readme = "README.md"
+authors = [
+    { name = "Peter Baumgartner", email = "5107405+pmbaumgartner@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "pypdfium2>=5.14,<6",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.13,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "C4", "RUF", "RET"]
+ignore = ["RET504"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=0.0.112",
+]
