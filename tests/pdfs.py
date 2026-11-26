@@ -74,6 +74,14 @@ def wordy() -> bytes:
     return pdf.finish(trailer=b"/Info %d 0 R" % info)
 
 
+def lengthy() -> bytes:
+    """One page of over a mebibyte of text: 33 strings of 32,000 x's, each under PDFium's limit on one string."""
+    pdf = Pdf()
+    shows = b"(%s) Tj " % (b"x" * 32_000) * 33
+    pdf.page(b"BT /F1 12 Tf 72 720 Td %s ET" % shows, HELVETICA)
+    return pdf.finish()
+
+
 def drawing() -> bytes:
     """One page of 100 by 50 points: the left half black, the top right quarter red, the rest blank."""
     pdf = Pdf()

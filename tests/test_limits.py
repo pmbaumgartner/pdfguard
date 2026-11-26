@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import pdfguard
+from pdfguard import _guard
 from pdfguard._footprint import footprint
 
 Pdfs = Callable[[str], Path]
@@ -91,6 +92,32 @@ def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
     parent.kill()
     parent.wait()
     assert wait_until(lambda: footprint(worker) == 0, seconds=3)
+
+
+def test_a_reply_before_the_first_sample_is_held_to_the_memory_limit(
+    pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_guard, "POLL_S", 60)  # every reply comes before the first sample
+    # Any worker holds more than 1 MiB.
+    with pytest.raises(pdfguard.MemoryExceeded):
+        pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=1))
+
+
+def test_a_bitmap_that_finds_no_shared_memory_fails_and_the_document_reads_on(
+    pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document = pdfguard.open(pdf("drawing"))
+    document.render(0)
+
+    def full(*arguments: object, **keywords: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_guard, "SharedMemory", full)
+        with pytest.raises(OSError):
+            document.render(0, dpi=144)  # a larger segment than the first
+    assert document.render(0).width == 100
+    document.close()
 
 
 def test_closing_a_document_ends_its_worker(pdf: Pdfs) -> None:

@@ -75,9 +75,24 @@ def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) ->
         assert document.worker_pid != worker
 
 
+def test_pages_added_through_pypdfium2_are_the_documents(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report")) as document:
+        document.pdf.new_page(100, 50)
+        assert len(document) == 4
+        bitmap = document.render(3)
+        assert (bitmap.width, bitmap.height) == (100, 50)
+        assert document.text(3) == ""
+
+
 def test_a_result_over_the_limit_fails_and_the_worker_stays(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("wordy"), limits=pdfguard.Limits(max_result_mib=1)) as document:
         page = document.pdf[0]
         with pytest.raises(pdfguard.ResultTooLarge):
             document.pdf.get_metadata_dict()
         assert page.get_textpage().get_text_bounded() == "Brief"
+
+
+def test_the_result_limit_does_not_bound_a_pages_text(pdf: Pdfs) -> None:
+    limits = pdfguard.Limits(max_result_mib=1, max_text_chars=2**21)
+    with pdfguard.open(pdf("lengthy"), limits=limits) as document:
+        assert document.text(0).count("x") == 33 * 32_000

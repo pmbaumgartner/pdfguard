@@ -3,8 +3,8 @@
 The calling process starts it as `python -m pdfguard._worker CHANNEL LIMIT`.
 CHANNEL is an inherited file descriptor, or on Windows a handle, and carries
 one request at a time and its reply, both pickled. LIMIT is the most bytes a
-reply may be. The standard input is a pipe that carries nothing, and whose end
-says the calling process is gone.
+reply to a call on pypdfium2's API may be. The standard input is a pipe that
+carries nothing, and whose end says the calling process is gone.
 
 A request acts on an object held here: it reads or sets an attribute of it,
 calls it, or calls one of its methods. What comes of that is copied into the
@@ -89,8 +89,8 @@ class Reader:
     def __init__(self, objects: dict[int, Any]) -> None:
         self.objects = objects
 
-    def open(self, path: str, password: str | None) -> int:
-        """Open the document, to be held under the handle PDF, and return how many pages it has."""
+    def open(self, path: str, password: str | None) -> None:
+        """Open the document, to be held under the handle PDF."""
         try:
             document = pdfium.PdfDocument(path, password=password)
         except OSError as error:
@@ -104,7 +104,6 @@ class Reader:
         # Form fields are drawn through a form environment, which has to exist before any page is counted or loaded.
         document.init_forms()
         self.objects[PDF] = document
-        return len(document)
 
     @property
     def document(self) -> pdfium.PdfDocument:
@@ -113,14 +112,22 @@ class Reader:
             raise ValueError("the document was closed in the worker, through Document.pdf")
         return document
 
+    def check(self, index: int) -> pdfium.PdfDocument:
+        """The document, once `index` is known to be one of its pages as it has them now."""
+        document = self.document
+        pages = len(document)
+        if not 0 <= index < pages:
+            raise IndexError(f"page index {index} is out of range: the document has {pages} pages")
+        return document
+
     def page_size(self, index: int) -> tuple[float, float]:
         # Read from the page's dictionary: its content is not parsed.
-        return self.document.get_page_size(index)
+        return self.check(index).get_page_size(index)
 
     def render(self, index: int, width: int, height: int, color: str, segment: str) -> None:
         """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels."""
         bitmap_format, channels, color_flags = FORMATS[color]
-        with closing(self.document[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
+        with closing(self.check(index)[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
             bitmap = raw.FPDFBitmap_CreateEx(width, height, bitmap_format, pixels, width * channels)
             if not bitmap:
@@ -136,7 +143,7 @@ class Reader:
                 raw.FPDFBitmap_Destroy(bitmap)
 
     def text(self, index: int, max_chars: int) -> str:
-        with closing(self.document[index]) as page, closing(page.get_textpage()) as textpage:
+        with closing(self.check(index)[index]) as page, closing(page.get_textpage()) as textpage:
             count = textpage.count_chars()
             if count > max_chars:
                 raise Failure("text_too_long", f"the page has {count} characters, over the limit of {max_chars}")
@@ -231,8 +238,10 @@ class Server:
         for handle in pickle.load(stream):
             self.objects.pop(handle, None)
         held: list[int] = []
+        ours = False  # a call on pdfguard's own reader, whose replies have limits of their own
         try:
             op, *arguments = Request(stream, self.objects).load()
+            ours = op == "call" and arguments[0] is self.objects[READER]
             reply, held = self.gives(OPERATIONS[op](*arguments))
         except Failure as failure:
             reply = pickle.dumps(failure.reply)
@@ -240,7 +249,7 @@ class Server:
             reply = pickle.dumps(("fail", "damaged", str(error), {}))
         except Exception as error:
             reply = raises(error)
-        if len(reply) > self.limit:
+        if not ours and len(reply) > self.limit:
             self.release(held)
             detail = f"the result is {len(reply)} bytes when copied, over the limit of {self.limit}"
             return pickle.dumps(("fail", "too_large", detail, {}))

@@ -141,12 +141,13 @@ class _Stopped(Exception):
 class _WorkerProcess:
     """A running worker and the channel to it."""
 
-    def __init__(self, reply_limit: int) -> None:
+    def __init__(self, limits: Limits) -> None:
         ours, theirs = multiprocessing.Pipe()
         handle = theirs.fileno()
         python, environment = _python()
+        result_limit = limits.max_result_mib * MIB
         # -P: the working directory is not a place to import from.
-        command = [python, "-P", "-m", "pdfguard._worker", str(handle), str(reply_limit)]
+        command = [python, "-P", "-m", "pdfguard._worker", str(handle), str(result_limit)]
         # The worker reads its standard input to learn that the calling process
         # is gone: this process holds the other end and never writes to it.
         try:
@@ -167,7 +168,9 @@ class _WorkerProcess:
         finally:
             theirs.close()
         self.channel: Channel = ours
-        self.reply_limit = reply_limit  # bytes: the worker sends no more, unless it is broken
+        # Bytes: the worker sends no more, unless it is broken. A page's text is
+        # bounded by its own limit, at most 4 bytes a character, not by the result limit.
+        self.reply_limit = max(result_limit, 4 * limits.max_text_chars) + MIB
         self.footprint = 0  # bytes, as last sampled
 
     def request(self, message: bytes, deadline: float, memory: int) -> bytes:
@@ -177,12 +180,16 @@ class _WorkerProcess:
         try:
             try:
                 self.channel.send_bytes(message)
-                while not self.channel.poll(POLL_S):
+                # The limits hold for a reply too, however soon it comes.
+                while True:
+                    ready = self.channel.poll(POLL_S)
                     self.footprint = footprint(self.process.pid)
                     if self.footprint > memory:
                         raise _Stopped("memory")
                     if time.monotonic() > deadline:
                         raise _Stopped("timeout")
+                    if ready:
+                        break
                 reply = self.channel.recv_bytes(self.reply_limit)
             except (EOFError, OSError):
                 # The channel closed under us, or carried a reply over the size limit.
@@ -196,7 +203,6 @@ class _WorkerProcess:
         except BaseException:
             self.kill()
             raise
-        self.footprint = footprint(self.process.pid)
         return reply
 
     def kill(self) -> None:
@@ -363,7 +369,6 @@ class Document:
         self._lock = threading.RLock()
         self._resources = _Resources()
         self._finalizer = weakref.finalize(self, self._resources.close)
-        self._pages = 0
         self._generation = 0  # which worker is the present one: it changes whenever a worker is given up
         self._live = 0  # objects of the present worker that the caller still holds
         self._dropped: deque[tuple[int, int]] = deque()  # (worker, handle) of each Remote collected since the last call
@@ -385,7 +390,8 @@ class Document:
         self.close()
 
     def __len__(self) -> int:
-        return self._pages
+        # Asked each time: the document can gain and lose pages through `pdf`.
+        return len(self.pdf)
 
     def close(self) -> None:
         """End the worker. Reading a closed document raises ValueError."""
@@ -418,9 +424,10 @@ class Document:
 
     def text(self, index: int) -> str:
         """The page's text, in the order PDFium reads it."""
-        index = self._index(index)
+        index = operator.index(index)
         with self._lock:
-            return self._read(index, self._deadline(), "text", index, self._limits.max_text_chars)
+            deadline = self._deadline()
+            return self._read(self._worker(deadline), index, deadline, "text", index, self._limits.max_text_chars)
 
     def render(
         self, index: int, *, dpi: float | None = None, max_edge: int | None = None, color: Color = "gray"
@@ -436,26 +443,22 @@ class Document:
             raise ValueError("max_edge must be at least 1")
         if color not in CHANNELS:
             raise ValueError(f"color must be one of {sorted(CHANNELS)}")
-        index = self._index(index)
+        index = operator.index(index)
         with self._lock:
             deadline = self._deadline()
-            points = self._read(index, deadline, "page_size", index)
+            # One worker for both steps: the page is not opened again between them.
+            worker = self._worker(deadline)
+            points = self._read(worker, index, deadline, "page_size", index)
             if not all(math.isfinite(edge) and edge > 0 for edge in points):
                 raise Damaged(f"the page's size is {points[0]} x {points[1]} points", index)
             scale = (72.0 if dpi is None else dpi) / 72 if max_edge is None else max_edge / max(points)
             width, height = _pixels(points, scale, self._limits.max_pixels)
             size = width * height * CHANNELS[color]
             segment = self._segment(size)
-            self._read(index, deadline, "render", index, width, height, color, segment.name)
+            self._read(worker, index, deadline, "render", index, width, height, color, segment.name)
             pixels = segment.buf
             assert pixels is not None  # None only once the segment is closed
             return Bitmap(width, height, color, bytes(pixels[:size]))
-
-    def _index(self, index: int) -> int:
-        index = operator.index(index)
-        if not 0 <= index < self._pages:
-            raise IndexError(f"page index {index} is out of range: the document has {self._pages} pages")
-        return index
 
     def _deadline(self) -> float:
         return time.monotonic() + self._limits.timeout_s
@@ -464,18 +467,22 @@ class Document:
         """A shared memory segment of at least `size` bytes, kept for the next bitmap."""
         resources = self._resources
         if resources.segment is None or resources.segment.size < size:
-            if resources.segment is not None:
-                resources.segment.close()
-                resources.segment.unlink()
+            # Let go of the old segment first, so a failure to make the new one leaves none behind.
+            old, resources.segment = resources.segment, None
+            if old is not None:
+                old.close()
+                old.unlink()
             resources.segment = SharedMemory(create=True, size=size)
         return resources.segment
 
     def _reader(self) -> Remote:
         return Remote(_Held(self, READER, None, "pdfguard._worker.Reader"))
 
-    def _read(self, page: int, deadline: float, method: str, *arguments: Any) -> Any:
-        """What pdfguard's own reader in the worker gives for the page."""
-        return self._call(page, deadline, "call", self._reader(), method, arguments, {})
+    def _read(self, worker: _WorkerProcess, page: int | None, deadline: float, method: str, *arguments: Any) -> Any:
+        """What pdfguard's own reader in `worker` gives for the page."""
+        buffer = io.BytesIO()
+        _Request(buffer, self).dump(("call", self._reader(), method, arguments, {}))
+        return self._request(worker, page, deadline, buffer.getvalue())
 
     def _remote(self, op: str, *arguments: Any) -> Any:
         """What the worker answers to a request on its objects: what a `Remote` asks."""
@@ -526,11 +533,9 @@ class Document:
             self._give_up()
             worker = None
         if worker is None:
-            worker = resources.worker = _WorkerProcess(self._limits.max_result_mib * MIB)
-            buffer = io.BytesIO()
-            _Request(buffer, self).dump(("call", self._reader(), "open", (self._path, self._password), {}))
+            worker = resources.worker = _WorkerProcess(self._limits)
             try:
-                self._pages = self._request(worker, None, deadline, buffer.getvalue())
+                self._read(worker, None, deadline, "open", self._path, self._password)
             except BaseException:
                 # A worker without the document open can answer nothing else.
                 self._give_up()
