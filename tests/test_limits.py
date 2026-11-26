@@ -100,7 +100,8 @@ def test_closing_a_document_ends_its_worker(pdf: Pdfs) -> None:
     worker = document.worker_pid
     assert worker is not None
     document.close()
-    assert footprint(worker) == 0
+    # Windows keeps a process that has exited on its books for a moment.
+    assert wait_until(lambda: footprint(worker) == 0, seconds=1)
     with pytest.raises(ValueError):
         document.text(0)
 

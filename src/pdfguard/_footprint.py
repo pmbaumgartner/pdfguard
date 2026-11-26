@@ -48,7 +48,8 @@ elif sys.platform == "win32":
     import psutil
 
     def footprint(pid: int) -> int:
-        """Bytes committed to the process `pid`, in memory or paged out; 0 once it has exited."""
+        """Bytes committed to the process `pid`, in memory or paged out; 0 once it
+        is gone, which on Windows can be a moment after it has exited."""
         try:
             return psutil.Process(pid).memory_info().vms
         except psutil.Error:
