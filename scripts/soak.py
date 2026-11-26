@@ -3,15 +3,17 @@ pdfguard, and report what happened.
 
     uv run scripts/soak.py DIRECTORY_OR_PDF... [--jobs 1] [--max-edge 512] [--timeout-s 10] [--memory-mib 1024]
 
-For each document: its outline, then each page's bitmap and text. A document
-is given up after 20 pages in a row have failed. Prints one JSON object:
-documents and pages by outcome, pages a second, this process's own memory at
-the start, at its highest and at the end, the workers it left running (there
-should be none), and the slowest and the failed pages.
+For each document: its outline, through pypdfium2's own API, then each page's
+bitmap and text, through pdfguard's. A document is given up after 20 pages in
+a row have failed. Prints one JSON object: documents and pages by outcome,
+pages a second, this process's own memory at the start, at its highest and at
+the end, the workers it left running (there should be none), and the slowest
+and the failed pages.
 """
 
 import argparse
 import heapq
+import itertools
 import json
 import os
 import time
@@ -28,6 +30,7 @@ import pdfguard
 from pdfguard._footprint import footprint
 
 GIVE_UP_AFTER = 20  # failed pages in a row
+OUTLINE_LIMIT = 10_000  # outline items read at most
 MIB = 2**20
 
 
@@ -40,6 +43,11 @@ class Outcome:
 
     def failed(self, path: Path, error: pdfguard.PdfError, **where: Any) -> None:
         self.failures.append({"file": str(path), **where, "error": type(error).__name__, "detail": str(error)})
+
+
+def workers() -> int:
+    """How many pdfguard workers this process has running."""
+    return sum("pdfguard._worker" in child.cmdline() for child in psutil.Process().children())
 
 
 def pdfs(inputs: list[Path]) -> Iterator[Path]:
@@ -60,7 +68,8 @@ def read(path: Path, limits: pdfguard.Limits, max_edge: int) -> Outcome:
         return outcome
     with document:
         try:
-            document.outline()
+            for _ in itertools.islice(document.pdf.get_toc(), OUTLINE_LIMIT):
+                pass
         except pdfguard.PdfError as error:
             outcome.failed(path, error, outline=True)
         failed_in_a_row = 0
@@ -116,7 +125,7 @@ def main() -> None:
                 "seconds": round(seconds, 1),
                 "pages_per_second": round(sum(pages.values()) / seconds, 1),
                 "own_memory_mib": {"start": start // MIB, "highest": highest // MIB, "end": footprint(me) // MIB},
-                "workers_left": len(psutil.Process().children()),  # this script starts no other process
+                "workers_left": workers(),
                 "slowest": [{"seconds": round(took, 2), "file": file, "page": index} for took, file, index in slowest],
                 "failures": failures,
             },

@@ -36,12 +36,10 @@ def test_a_page_over_the_memory_limit_fails_and_the_rest_reads(pdf: Pdfs, name: 
         assert document.text(len(document) - 1) == "After"
 
 
-def test_metadata_does_not_load_a_page(pdf: Pdfs) -> None:
+def test_opening_a_document_loads_no_page(pdf: Pdfs) -> None:
     # Loading the second page would pass either limit.
     with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(timeout_s=2, memory_mib=128)) as document:
-        assert document.info.page_count == 3
-        assert document.page_size(1) == (612, 792)
-        assert document.page_label(1) == ""
+        assert len(document) == 3
 
 
 def test_a_page_over_the_time_limit_fails_on_time_and_the_rest_reads(pdf: Pdfs) -> None:

@@ -1,4 +1,5 @@
-"""What the calling process and the worker share: the channel between them."""
+"""What the calling process and the worker share: the channel between them, and
+the numbers of the objects that every worker holds."""
 
 import sys
 
@@ -8,4 +9,11 @@ if sys.platform == "win32":
 else:
     from multiprocessing.connection import Connection as Channel
 
-__all__ = ["Channel"]
+# Handles that name the same object in every worker of a document, so that what
+# the calling process holds for one goes on working when the worker is replaced.
+READER = 0  # pdfguard's own reader, which draws bitmaps and collects text
+PDFIUM = 1  # the pypdfium2 module
+PDF = 2  # the open document, a pypdfium2.PdfDocument
+FIRST = 3  # the lowest handle of an object the calling process came to hold by asking
+
+__all__ = ["FIRST", "PDF", "PDFIUM", "READER", "Channel"]
