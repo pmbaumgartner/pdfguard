@@ -44,6 +44,17 @@ if sys.platform == "darwin":
             return 0
         return info.ri_phys_footprint
 
+elif sys.platform == "win32":
+    import psutil
+
+    def footprint(pid: int) -> int:
+        """Bytes committed to the process `pid`, in memory or paged out; 0 once it
+        is gone, which on Windows can be a moment after it has exited."""
+        try:
+            return psutil.Process(pid).memory_info().vms
+        except psutil.Error:
+            return 0
+
 else:
 
     def footprint(pid: int) -> int:

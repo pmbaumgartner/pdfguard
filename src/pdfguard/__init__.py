@@ -13,6 +13,8 @@ and a memory limit. A document or page that cannot be read within them raises a
                 bitmap = document.render(index, max_edge=1024)
             except pdfguard.PdfError as error:
                 ...  # this page only
+
+        document.pdf  # the document as pypdfium2 has it, in the worker
 """
 
 from pdfguard._guard import (
@@ -22,11 +24,11 @@ from pdfguard._guard import (
     Damaged,
     Document,
     Encrypted,
-    Info,
     Limits,
+    Lost,
     MemoryExceeded,
-    OutlineItem,
     PdfError,
+    ResultTooLarge,
     TextTooLong,
     Timeout,
 )
@@ -40,11 +42,11 @@ __all__ = [
     "Damaged",
     "Document",
     "Encrypted",
-    "Info",
     "Limits",
+    "Lost",
     "MemoryExceeded",
-    "OutlineItem",
     "PdfError",
+    "ResultTooLarge",
     "TextTooLong",
     "Timeout",
     "open",

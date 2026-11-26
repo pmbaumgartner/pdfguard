@@ -1,0 +1,83 @@
+"""pypdfium2's own API, used through the worker."""
+
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+import pdfguard
+
+Pdfs = Callable[[str], Path]
+
+
+def test_the_document_is_as_pypdfium2_has_it(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report")) as document:
+        assert document.pdf.get_metadata_dict(skip_empty=True) == {"Title": "Quarterly report", "Author": "A. Clerk"}
+        assert document.pdf.get_page_size(0) == (612, 792)
+        assert [document.pdf.get_page_label(index) for index in range(3)] == ["i", "ii", "iii"]
+        outline = [(item.level, item.get_title(), item.get_dest().get_index()) for item in document.pdf.get_toc()]
+        assert outline == [(0, "Summary", 0), (0, "Appendix", 2)]
+        texts = [page.get_textpage().get_text_bounded() for page in document.pdf]
+        assert texts == ["Page one of the report", "Page two of the report", "Page three of the report"]
+
+
+def test_the_raw_api_takes_what_the_helpers_give(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report")) as document:
+        raw = document.pdfium.raw
+        textpage = document.pdf[2].get_textpage()
+        assert raw.FPDFText_CountChars(textpage) == len("Page three of the report")
+        box = raw.FS_RECTF()
+        box.left = 72
+        assert box.left == 72
+
+
+def test_a_bitmap_of_pypdfium2s_is_read_where_it_lies(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("drawing")) as document:
+        bitmap = document.pdf[0].render(grayscale=True)
+        assert (bitmap.width, bitmap.height) == (100, 50)
+        assert bitmap.buffer[10 * bitmap.stride + 10] == 0  # the black half
+        assert bitmap.buffer[40 * bitmap.stride + 75] == 255  # blank, below the red quarter
+
+
+def test_errors_in_the_worker_are_raised_here(pdf: Pdfs, tmp_path: Path) -> None:
+    letter = tmp_path / "letter.pdf"
+    letter.write_bytes(b"%PDF-1.7\nDear reader,\n")
+    with pdfguard.open(pdf("report")) as document:
+        worker = document.worker_pid
+        with pytest.raises(AttributeError):
+            document.pdfium.no_such_function()
+        with pytest.raises(pdfguard.Damaged):
+            document.pdfium.PdfDocument(letter)
+        assert document.worker_pid == worker
+
+
+def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(memory_mib=256)) as document:
+        pdf_ = document.pdf
+        before = pdf_[0]
+        with pytest.raises(pdfguard.MemoryExceeded):
+            pdf_.get_page(1)  # loading the page is what costs
+        with pytest.raises(pdfguard.Lost):
+            before.get_textpage()
+        assert pdf_[2].get_textpage().get_text_bounded() == "After"
+
+
+def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) -> None:
+    # Any worker holds more than 1 MiB.
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(recycle_mib=1)) as document:
+        page = document.pdf[0]
+        worker = document.worker_pid
+        assert document.text(1) == "Page two of the report"
+        assert document.worker_pid == worker
+        assert page.get_textpage().get_text_bounded() == "Page one of the report"
+        del page
+        assert document.text(1) == "Page two of the report"
+        assert document.worker_pid != worker
+
+
+def test_a_result_over_the_limit_fails_and_the_worker_stays(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("wordy"), limits=pdfguard.Limits(max_result_mib=1)) as document:
+        page = document.pdf[0]
+        with pytest.raises(pdfguard.ResultTooLarge):
+            document.pdf.get_metadata_dict()
+        assert page.get_textpage().get_text_bounded() == "Brief"

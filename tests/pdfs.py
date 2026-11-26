@@ -66,6 +66,14 @@ def report() -> bytes:
     return pdf.finish(b"/Outlines %d 0 R /PageLabels << /Nums [0 << /S /r >>] >>" % outline, b"/Info %d 0 R" % info)
 
 
+def wordy() -> bytes:
+    """One page of text, under a title of over a mebibyte."""
+    pdf = Pdf()
+    text_page(pdf, "Brief")
+    info = pdf.add(b"<< /Title (%s) >>" % (b"x" * (2**20 + 1)))
+    return pdf.finish(trailer=b"/Info %d 0 R" % info)
+
+
 def drawing() -> bytes:
     """One page of 100 by 50 points: the left half black, the top right quarter red, the rest blank."""
     pdf = Pdf()

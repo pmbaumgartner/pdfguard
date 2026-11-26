@@ -10,23 +10,9 @@ import pdfguard
 Pdfs = Callable[[str], Path]
 
 
-def test_info_gives_the_page_count_version_and_metadata(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("report")) as document:
-        assert len(document) == document.info.page_count == 3
-        assert document.info.pdf_version == "1.7"
-        assert document.info.metadata == {"Title": "Quarterly report", "Author": "A. Clerk"}
-
-
-def test_pages_have_sizes_and_labels_and_the_document_an_outline(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("report")) as document:
-        assert document.page_size(0) == (612, 792)
-        assert [document.page_label(index) for index in range(3)] == ["i", "ii", "iii"]
-        assert document.outline() == [pdfguard.OutlineItem(0, "Summary", 0), pdfguard.OutlineItem(0, "Appendix", 2)]
-
-
 def test_text_is_the_pages_own(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report")) as document:
-        assert [document.text(index) for index in range(3)] == [
+        assert [document.text(index) for index in range(len(document))] == [
             "Page one of the report",
             "Page two of the report",
             "Page three of the report",
