@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import deque
 from contextlib import suppress
 
@@ -61,9 +62,12 @@ class WorkerProcess:
             with self.process:  # which closes its standard input and waits for it
                 self.process.kill()
             raise
+        _workers.add(self)
 
-    def request(self, message: bytes, deadline: float, memory_bytes: int, reply_limit_bytes: int) -> bytes:
-        """The worker's reply to `message`, of at most `reply_limit_bytes`. A
+    def request(
+        self, messages: list[bytes | memoryview], deadline: float, memory_bytes: int, reply_limit_bytes: int
+    ) -> bytes:
+        """The worker's reply to `messages`, of at most `reply_limit_bytes`. A
         worker that runs past `deadline`, or holds or is refused more than
         `memory_bytes`, is killed, and raises `TimedOut` or `MemoryExceeded`;
         one that dies, or whose reply is longer, raises `Crashed`. No worker
@@ -72,7 +76,8 @@ class WorkerProcess:
         try:
             try:
                 self.cap.limit(memory_bytes)
-                self.channel.send_bytes(message)
+                for message in messages:
+                    self.channel.send_bytes(message)
                 # The limits hold for a reply too, however soon it comes.
                 while True:
                     ready = self.channel.poll(POLL_S)
@@ -103,17 +108,19 @@ class WorkerProcess:
 
     def kill(self) -> None:
         """End the worker now; a second call does nothing. The worker holds nothing that needs a clean exit."""
-        self.process.kill()
-        self.process.wait()
-        self.cap.close()
-        self.channel.close()
-        assert self.process.stdin is not None  # a pipe, by the way the process was started
-        self.process.stdin.close()
+        try:
+            self.process.kill()
+            self.process.wait()
+        finally:
+            self.cap.close()
+            self.channel.close()
+            assert self.process.stdin is not None  # a pipe, by the way the process was started
+            self.process.stdin.close()
 
 
+_workers: "weakref.WeakSet[WorkerProcess]" = weakref.WeakSet()  # every worker started, until it is collected
 _spares: deque[WorkerProcess] = deque()  # started and idle, oldest first, for the documents opened next
 _spares_wanted = 0
-_spares_pid = os.getpid()  # the process they belong to: a forked one has only copies of them
 _spares_lock = threading.Lock()
 
 
@@ -132,7 +139,6 @@ def warm(count: int) -> None:
     if count < 0:
         raise ValueError("count must not be negative")
     with _spares_lock:
-        _own_spares()
         _spares_wanted = count
         while len(_spares) > count:
             _spares.pop().kill()
@@ -142,7 +148,6 @@ def warm(count: int) -> None:
 def take_worker() -> WorkerProcess:
     """A worker for a document: the oldest spare that `warm` had started, or a new one."""
     with _spares_lock:
-        _own_spares()
         worker = None
         while _spares and worker is None:
             spare = _spares.popleft()
@@ -161,14 +166,21 @@ def _top_up() -> None:
         _spares.append(WorkerProcess())
 
 
-def _own_spares() -> None:
-    """In a forked process, forget the spares: they are the parent's, which goes on using them."""
-    global _spares_pid
-    if os.getpid() != _spares_pid:
-        _spares.clear()
-        _spares_pid = os.getpid()
+def _forget_workers() -> None:
+    """In a forked process, let go of the parent's workers, which it goes on using: forget its spares, and close
+    this process's copies of every worker's pipes, so that a worker still ends with the parent."""
+    global _spares_lock, _spares_wanted
+    _spares_lock = threading.Lock()  # another thread may have held it at the fork
+    for worker in _workers:
+        worker.channel.close()
+        assert worker.process.stdin is not None  # a pipe, by the way the process was started
+        worker.process.stdin.close()
+    _spares.clear()
+    _spares_wanted = 0
 
 
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_workers)
 atexit.register(warm, 0)
 
 

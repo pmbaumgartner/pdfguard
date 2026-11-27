@@ -11,6 +11,7 @@ import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pdfguard._errors import Damaged, WorkerLost
@@ -128,11 +129,14 @@ class Document:
 
     def close(self) -> None:
         """End the document's workers. Reading a closed document raises ValueError."""
-        self._first.close()
         with self._turn:
-            slots = list(self._slots)  # all of them: none is made once the first is closed
-            self._turn.notify_all()  # every thread waiting for a slot, to find the document closed
-        for slot in slots[1:]:  # the first is closed above
+            slots = list(self._slots)  # all of them: none is made once the first is refused
+            # Every slot at once, before any call ends: a thread that has a slot and has yet to read through it
+            # finds it closed, as does every thread waiting for one, notified here.
+            for slot in slots:
+                slot.refuse()
+            self._turn.notify_all()
+        for slot in slots:
             slot.close()
 
     def text(self, index: int) -> str:
@@ -162,7 +166,7 @@ class Document:
             raise ValueError("give dpi or long_edge, not both")
         if dpi is not None and not dpi > 0:
             raise ValueError("dpi must be positive")
-        if long_edge is not None and long_edge < 1:
+        if long_edge is not None and operator.index(long_edge) < 1:
             raise ValueError("long_edge must be at least 1")
         if color not in BYTES_PER_PIXEL:
             raise ValueError(f"color must be one of {sorted(BYTES_PER_PIXEL)}")
@@ -175,22 +179,28 @@ class Document:
             scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(points)
             width, height = _pixels(points, scale, slot.limits.max_pixels)
             size = width * height * BYTES_PER_PIXEL[color]
-            segment = slot.segment(size)
-            pixels = segment.buf
-            assert pixels is not None  # None only once the segment is closed
-            # The segment holds the last bitmap, and the worker may be stopped before it fills it.
-            _whiten(pixels, size)
+            # A segment for this bitmap alone: one kept for the next would hold its room in /dev/shm for as long as
+            # the document is open.
+            segment = SharedMemory(create=True, size=size)
             try:
-                read("render", index, width, height, color, segment.name)
-            except WorkerLost:
-                if not partial:
-                    raise
-                # The worker is gone, and what it drew stays.
-                drawn = bytes(pixels[:size])
-                if drawn.count(WHITE) == size:
-                    raise
-                return Bitmap(width, height, color, drawn, complete=False)
-            return Bitmap(width, height, color, bytes(pixels[:size]))
+                pixels = segment.buf
+                assert pixels is not None  # None only once the segment is closed
+                # White, for the worker to draw on: it may be stopped before it draws anything.
+                _whiten(pixels, size)
+                try:
+                    read("render", index, width, height, color, segment.name)
+                except WorkerLost:
+                    if not partial:
+                        raise
+                    # The worker is gone, and what it drew stays.
+                    drawn = bytes(pixels[:size])
+                    if drawn.count(WHITE) == size:
+                        raise
+                    return Bitmap(width, height, color, drawn, complete=False)
+                return Bitmap(width, height, color, bytes(pixels[:size]))
+            finally:
+                segment.close()
+                segment.unlink()
 
     @property
     def worker_pids(self) -> tuple[int, ...]:
@@ -224,15 +234,21 @@ class Document:
     def _free_slot(self) -> Generator[Slot]:
         """A slot to read a page through, which no other thread reads through meanwhile: the first that is
         free, so that a caller with one thread sees what it changed through `pdf`, or a new one, of which there
-        come to be as many as are needed at once, up to `workers`."""
+        come to be as many as are needed at once, up to `workers`.
+
+        A call through `pdf` holds the first slot without taking it here, so a slot it holds is passed over
+        while another can be had, and waited for only when none can."""
         with self._turn:
             while True:
                 self._first.check()  # each time round: the document may have been closed while this thread waited
-                slot = next((slot for slot in self._slots if slot not in self._busy), None)
+                free = [slot for slot in self._slots if slot not in self._busy]
+                slot = next((slot for slot in free if not slot.busy), None)
                 if slot is None and len(self._slots) < self._workers:
                     # It starts its worker in the call that first reads through it, within that call's time limit.
                     slot = Slot(self._first.source, self._first.password, self._first.limits)
                     self._slots.append(slot)
+                if slot is None and free:
+                    slot = free[0]  # its turn comes when the call through `pdf` ends
                 if slot is not None:
                     break
                 self._turn.wait()

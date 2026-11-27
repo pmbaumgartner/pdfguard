@@ -150,13 +150,18 @@ class Reader:
             return textpage.get_text_range() if count > 0 else ""
 
 
+def package(obj: object) -> str | None:
+    """The top-level package of the module that defines `obj`, if it is a class or a function, or else its type."""
+    named = isinstance(obj, (type, types.FunctionType, types.BuiltinFunctionType))
+    module = (obj if named else type(obj)).__module__
+    return module.partition(".")[0] if isinstance(module, str) else None
+
+
 def stays(obj: object) -> bool:
     """Whether `obj` is held here, with a handle going to the calling process, instead of being copied there."""
     if isinstance(obj, (types.ModuleType, types.GeneratorType, types.MethodType)):
         return True
-    named = isinstance(obj, (type, types.FunctionType, types.BuiltinFunctionType))
-    module = (obj if named else type(obj)).__module__
-    return isinstance(module, str) and module.partition(".")[0] in HELD
+    return package(obj) in HELD
 
 
 def call(target: Any, name: str | None, arguments: tuple[Any, ...], keywords: dict[str, Any]) -> Any:
@@ -166,14 +171,17 @@ def call(target: Any, name: str | None, arguments: tuple[Any, ...], keywords: di
 
 def iterate(target: Iterable[Any]) -> Iterator[Any]:
     """An iterator over `target` that stays here: a generator, where iter() can give one that would be copied."""
-    return (item for item in target)
+    return target if isinstance(target, types.GeneratorType) else (item for item in target)
 
 
 def methods(target: object) -> frozenset[str]:
     """The names that are methods of every object of `target`'s type, which the
-    calling process can then call without first asking what they are."""
+    calling process can then call without first asking what they are. A class
+    is no method: reading one gives the class."""
     kind = type(target)
-    return frozenset(name for name in dir(kind) if callable(getattr(kind, name, None)))
+    return frozenset(
+        name for name in dir(kind) if callable(value := getattr(kind, name, None)) and not isinstance(value, type)
+    )
 
 
 # What a request can do with an object: what the calling process asks of a `Remote` for it, an attribute read
@@ -196,8 +204,8 @@ OPERATIONS: dict[str, Callable[..., Any]] = {
 class Request(pickle.Unpickler):
     """Unpickles a request: a handle comes out as the object held under it."""
 
-    def __init__(self, file: io.BytesIO, objects: dict[int, Any]) -> None:
-        super().__init__(file)
+    def __init__(self, file: io.BytesIO, objects: dict[int, Any], buffers: list[bytes]) -> None:
+        super().__init__(file, buffers=buffers)
         self.objects = objects
 
     def persistent_load(self, pid: int) -> Any:
@@ -223,6 +231,29 @@ class Reply(pickle.Pickler):
         return handle, f"{kind.__module__}.{kind.__qualname__}"
 
 
+class Bounded(io.BytesIO):
+    """A buffer that refuses to hold more than `limit` bytes: a result over the limit fails as it is pickled,
+    before a copy of it costs as much as the result again."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.limit = limit
+
+    def write(self, data: Any) -> int:
+        if self.tell() + memoryview(data).nbytes > self.limit:
+            raise ResultTooLarge(f"the result is over the limit of {self.limit} bytes when copied")
+        return super().write(data)
+
+
+class ErrorCopy(pickle.Pickler):
+    """Pickles an error to be raised in the calling process, which must not need pypdfium2 to unpickle it: no
+    part of it can be pypdfium2's, neither its type nor anything it carries."""
+
+    def persistent_id(self, obj: object) -> None:
+        if package(obj) in PDFIUM_PACKAGES:
+            raise pickle.PicklingError("pypdfium2's own")
+
+
 class Server:
     """The objects the calling process holds handles to, and the answers to its requests on them."""
 
@@ -231,43 +262,46 @@ class Server:
         self.objects[READER] = Reader(self.objects)
         self.handles = itertools.count(FIRST)
 
-    def answer(self, request: bytes) -> bytes:
-        stream = io.BytesIO(request)
+    def answer(self, channel: Channel) -> bytes | memoryview:
+        """The reply to the next request on `channel`. EOFError once the calling process has closed its end."""
+        stream = io.BytesIO(channel.recv_bytes())
         # The header comes first and apart, to be read even if the rest cannot be: the most bytes the reply may be,
-        # and the handles the calling process has dropped.
-        limit, dropped = pickle.load(stream)
+        # the handles the calling process has dropped, and how many buffers follow the request, each a message of
+        # its own, which the request unpickles as it is: a document given as bytes is held once, as received.
+        limit, dropped, count = pickle.load(stream)
+        buffers = [channel.recv_bytes() for _ in range(count)]
         for handle in dropped:
             self.objects.pop(handle, None)
-        held: list[int] = []
         try:
-            op, *arguments = Request(stream, self.objects).load()
-            reply, held = self.gives(OPERATIONS[op](*arguments))
+            op, *arguments = Request(stream, self.objects, buffers).load()
+            return self.gives(OPERATIONS[op](*arguments), limit)
         except pdfium.PdfiumError as error:
             reply = raises(Damaged(str(error)))
         except Exception as error:
             reply = raises(error)
         if len(reply) > limit:
-            self.release(held)
-            return raises(ResultTooLarge(f"the result is {len(reply)} bytes when copied, over the limit of {limit}"))
+            return raises(ResultTooLarge(f"the error is {len(reply)} bytes when copied, over the limit of {limit}"))
         return reply
 
-    def gives(self, result: Any) -> tuple[bytes, list[int]]:
-        """The reply that gives `result`, and the handles it gives out."""
+    def gives(self, result: Any, limit: int) -> memoryview:
+        """The reply that gives `result`, in at most `limit` bytes."""
         try:
-            return self.pickled(result, NOTHING)
+            return self.pickled(result, NOTHING, limit)
+        except ResultTooLarge:
+            raise
         except Exception:
             # It cannot be copied to the calling process: hold all of it here.
-            return self.pickled(result, result)
+            return self.pickled(result, result, limit)
 
-    def pickled(self, result: Any, always_held: object) -> tuple[bytes, list[int]]:
-        buffer = io.BytesIO()
+    def pickled(self, result: Any, always_held: object, limit: int) -> memoryview:
+        buffer = Bounded(limit)
         reply = Reply(buffer, self, always_held)
         try:
             reply.dump(("ok", result))
         except BaseException:
             self.release(reply.held)
             raise
-        return buffer.getvalue(), reply.held
+        return buffer.getbuffer()
 
     def release(self, handles: list[int]) -> None:
         for handle in handles:
@@ -275,11 +309,12 @@ class Server:
 
 
 def raises(error: Exception) -> bytes:
-    """The reply that raises `error` in the calling process."""
-    # An exception of pypdfium2's would have pypdfium2 imported there to be unpickled.
-    if type(error).__module__.partition(".")[0] not in PDFIUM_PACKAGES:
-        with suppress(Exception):
-            return pickle.dumps(("raise", error))
+    """The reply that raises `error` in the calling process: as itself, unless it is pypdfium2's, or carries
+    something of pypdfium2's, which would have pypdfium2 imported there to be unpickled."""
+    buffer = io.BytesIO()
+    with suppress(Exception):
+        ErrorCopy(buffer).dump(("raise", error))
+        return buffer.getvalue()
     return pickle.dumps(("raise", RuntimeError(f"{type(error).__qualname__}: {error}")))
 
 
@@ -301,10 +336,11 @@ def serve(channel: Channel) -> None:
         find_fonts()
     while True:
         try:
-            request = channel.recv_bytes()
+            reply = server.answer(channel)
         except EOFError:
             return
-        channel.send_bytes(server.answer(request))
+        channel.send_bytes(reply)
+        del reply  # not held while the next request waits, nor counted in its memory
 
 
 def end_with_parent() -> None:

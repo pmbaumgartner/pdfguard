@@ -15,7 +15,7 @@ import psutil
 import pytest
 
 import pdfguard
-from pdfguard import _process, _slot
+from pdfguard import _document, _process
 from pdfguard._footprint import footprint
 
 Pdfs = Callable[[str], Path]
@@ -63,11 +63,10 @@ def test_a_render_stopped_by_a_limit_keeps_what_was_drawn(pdf: Pdfs) -> None:
     assert partial.data[100 * 612 + 600] == 255  # the margin beside the images, where nothing is drawn
 
 
-def test_a_render_stopped_before_it_draws_keeps_nothing_not_even_the_page_before(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(memory_mib=256)) as document:
-        assert min(document.render(0).data) == 0  # its text, in the memory the next bitmap is drawn in
-        with pytest.raises(pdfguard.MemoryExceeded):
-            document.render(1, partial=True)  # stopped while the page loads
+def test_a_render_stopped_before_it_draws_keeps_nothing(pdf: Pdfs) -> None:
+    limits = pdfguard.Limits(memory_mib=256)
+    with pdfguard.open(pdf("explosive"), limits=limits) as document, pytest.raises(pdfguard.MemoryExceeded):
+        document.render(1, partial=True)  # stopped while the page loads
 
 
 def test_a_page_over_the_time_limit_fails_on_time_and_the_rest_reads(pdf: Pdfs) -> None:
@@ -184,6 +183,40 @@ def test_a_forked_process_leaves_its_parents_spare_workers_alone(pdf: Pdfs) -> N
         pdfguard.warm(0)
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
+def test_the_worker_ends_with_its_parent_while_a_process_forked_from_it_lives_on(pdf: Pdfs) -> None:
+    script = (
+        "import os, sys, time, pdfguard\n"
+        "document = pdfguard.open(sys.argv[1])\n"
+        "child = os.fork()\n"
+        "if child == 0:\n"
+        "    time.sleep(60)\n"
+        "    os._exit(0)\n"
+        "print(child, *document.worker_pids, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", script, pdf("report")], stdout=subprocess.PIPE, text=True)
+    assert parent.stdout is not None
+    child, worker = map(int, parent.stdout.readline().split())
+    try:
+        parent.kill()
+        parent.wait()
+        assert wait_until(lambda: footprint(worker) == 0, seconds=3)
+    finally:
+        os.kill(child, signal.SIGKILL)
+
+
+def test_a_document_given_as_bytes_is_not_counted_twice_against_the_recycle_limit(pdf: Pdfs) -> None:
+    # A worker holds the document once, opened; counted again as the request that brought it, it is recycled
+    # after every call.
+    data = pdf("report").read_bytes() + b"%" * (128 * 2**20) + b"\n"
+    with pdfguard.open(data, limits=pdfguard.Limits(recycle_mib=224)) as document:
+        worker = document.worker_pids
+        for _ in range(2):
+            assert document.text(0) == "Page one of the report"
+        assert document.worker_pids == worker
+
+
 def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
     script = (
         "import sys, pdfguard\n"
@@ -232,9 +265,9 @@ def test_a_bitmap_that_finds_no_shared_memory_fails_and_the_document_reads_on(
         raise OSError(28, "No space left on device")
 
     with monkeypatch.context() as patch:
-        patch.setattr(_slot, "SharedMemory", full)
+        patch.setattr(_document, "SharedMemory", full)
         with pytest.raises(OSError):
-            document.render(0, dpi=144)  # a larger segment than the first
+            document.render(0)
     assert document.render(0).width == 100
     document.close()
 
@@ -252,7 +285,6 @@ def test_closing_a_document_ends_its_worker(pdf: Pdfs) -> None:
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
 def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("drawing")) as document:
-        document.render(0)  # the bitmaps' shared memory, which the child must not remove
         child = os.fork()
         if child == 0:
             try:
@@ -264,7 +296,7 @@ def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf
                 os._exit(1)  # read, or failed some other way
         _, status = os.waitpid(child, 0)
         assert os.waitstatus_to_exitcode(status) == 0
-        assert document.render(0, dpi=144).width == 200  # a new segment, in place of the first
+        assert document.render(0, dpi=144).width == 200
 
 
 def test_a_page_with_more_text_than_the_limit_fails(pdf: Pdfs) -> None:

@@ -58,8 +58,8 @@ Document.text(index)
   read("text", index, max_text_chars)
     _read → _Request pickles ("call", <Reader handle>, "text", args, {})
     _request
-      header = (reply limit, handles the caller has dropped)
-      WorkerProcess.request(header + request, deadline, memory_mib, reply limit + 1 MiB)
+      header = (reply limit, handles the caller has dropped, number of out-of-band buffers)
+      WorkerProcess.request([header + request, *buffers], deadline, memory_mib, reply limit + 1 MiB)
       _Reply unpickles the reply → returns the value, or raises the error with error.index = index
 ```
 
@@ -68,14 +68,18 @@ In the worker:
 ```text
 serve(channel)
   find_fonts()                            # only if no request is waiting yet, i.e. a spare from warm()
-  loop: Server.answer(request)
-    read the header: delete the dropped handles
+  loop: Server.answer(channel)
+    read the header: receive the buffers that follow, delete the dropped handles
     Request unpickles (op, *arguments)    # a handle comes out as the object it names
     OPERATIONS[op](*arguments)            # get, set, call, len, iter, getitem, ...
     gives(result)                         # pickle it; objects that must stay become new handles
     PdfiumError → Damaged
     reply longer than the limit → ResultTooLarge, and the new handles are let go
 ```
+
+A document given as `bytes` goes to each new worker as a `pickle.PickleBuffer`, out of band: it is sent as a
+message of its own, straight from `Slot.source`, and the worker opens the very `bytes` it receives. Neither side
+copies it, and the worker's footprint counts it once.
 
 ## Holding a request to its limits
 
@@ -98,7 +102,9 @@ On Windows, each worker is in a job object of its own (`MemoryCap`), whose per-p
 two samples. The worker may crash, raise `MemoryError`, or carry on without the memory. PDFium sometimes skips what
 it could not allocate and draws the rest. So the job also posts a message to a completion port, and `has_refused()`
 drains it: whatever the worker did, the call raises `MemoryExceeded`. The limit is set at the first request,
-not when the worker starts, because a spare from `warm()` has no document, and so no limits, yet. On macOS and
+not when the worker starts, because a spare from `warm()` has no document, and so no limits, yet. The job is
+also set to kill its worker when its last handle closes, so a worker can't outlive the calling process however
+that process ends. On macOS and
 Linux, `MemoryCap` does nothing. An unprivileged process can't give its child a cgroup there.
 
 Every exception that leaves `request` kills the worker first, so a worker never outlives a failed call.
@@ -109,7 +115,7 @@ Three other limits are enforced by size, not by stopping the worker:
 
 | Limit            | Where it is checked                                                         |
 | ---------------- | --------------------------------------------------------------------------- |
-| `max_result_mib` | The worker compares its pickled reply with the limit in the request header. |
+| `max_result_mib` | The worker stops pickling its reply once it passes the limit in the header.  |
 | `max_text_chars` | `Reader.text` counts characters before it extracts any.                     |
 | `max_pixels`     | `_pixels()` in the calling process scales the bitmap down before asking.    |
 
@@ -128,18 +134,19 @@ sequenceDiagram
     D->>W: page_size(index)
     W-->>D: (width_pt, height_pt), from the page dictionary
     D->>D: _pixels(): scale, then fit max_pixels
-    D->>S: segment(size): reuse, or grow the SharedMemory
+    D->>D: a new SharedMemory of size bytes
     D->>D: _whiten(): fill with 0xFF
     D->>W: render(index, width, height, color, segment name)
     W->>W: FPDFBitmap_CreateEx over the segment, packed rows
     W->>W: FPDF_RenderPageBitmap, then FPDF_FFLDraw for form fields
     W-->>D: None
-    D->>D: Bitmap(bytes(segment[:size]))
+    D->>D: Bitmap(bytes(segment[:size])), then close and unlink the segment
 ```
 
 The worker draws straight into the caller's memory, so the pixels never go through the pipe. Because the segment
 is white before each render, `partial=True` can still read the segment after a `WorkerLost`: if any byte is not
-white, it returns what had been drawn, with `complete=False`.
+white, it returns what had been drawn, with `complete=False`. Each render has a segment of its own, released
+when it returns, so an open document holds no room in `/dev/shm` between renders.
 
 ## Remote objects and handles
 
@@ -204,29 +211,33 @@ starts another in its place. `atexit` calls `warm(0)`.
 ```text
 Document._free_slot()               # under a Condition
   loop
-    the first Slot in list order that no thread is using
-    or, if all are busy and there are fewer than workers=, a new Slot (its worker starts on first use)
+    the first Slot in list order that no thread is using, and no call through `pdf` holds
+    or, if there is none and there are fewer than workers=, a new Slot (its worker starts on first use)
+    or the first Slot that no thread is using, behind the call through `pdf`
     or wait to be notified
 ```
 
 Searching in list order means a single thread always gets the first Slot. That is the one behind
 `document.pdf`, so a single-threaded caller sees the changes it made through `pdf`. Every Slot has its own
-worker, lock, shared memory segment, generation and limits.
+worker, lock, generation and limits. `Document.close()` refuses every Slot under the Condition before it waits for
+any call to end, so a thread that has a Slot but has not yet read through it finds the document closed.
 
 ## Errors across the pipe
 
 - pdfguard's own errors are raised in the worker (`Encrypted`, `Damaged`, `TextTooLong`, `ResultTooLarge`).
   `_errors.py` does not import pypdfium2, so they unpickle in the calling process as themselves.
   `Slot._request` sets `error.index` to the page the call was for.
-- A `PdfiumError` becomes `Damaged`. Any other pypdfium2 exception, and any exception that cannot be pickled,
-  becomes a `RuntimeError` with its type name in the message, because unpickling it would import pypdfium2 in the
-  caller.
+- A `PdfiumError` becomes `Damaged`. Any other pypdfium2 exception, any exception that carries a pypdfium2
+  object or class, and any exception that cannot be pickled, becomes a `RuntimeError` with its type name in the
+  message, because unpickling it would import pypdfium2 in the caller. `ErrorCopy.persistent_id` refuses anything of
+  pypdfium2's as the error is pickled.
 - Other exceptions (`ValueError`, `IndexError`, `ctypes.ArgumentError`, ...) are raised again as they are.
 - A `BaseException` that is not an `Exception` ends the worker, and the caller sees `Crashed`.
 - `WorkerLost` and its subclasses are raised only in the calling process, by `WorkerProcess.request`.
 
 ## Fork safety
 
-`_Resources` and the spare pool record the PID that made them. In a forked child, a Slot's `check()` raises
-`RuntimeError`, closing it there leaves the parent's worker and segment alone, and `_own_spares()` forgets the
-parent's spares.
+`_Resources` records the PID that made it. In a forked child, a Slot's `check()` raises `RuntimeError`, and closing
+it there leaves the parent's worker alone. An `os.register_at_fork` hook, `_forget_workers()`, forgets the parent's
+spares and closes the child's copies of every worker's channel and stdin pipe, so a worker still ends when the
+parent does, even while the child lives on.

@@ -1,6 +1,6 @@
 """The operating system's own hold on a worker's memory, where it offers one that needs no privileges: on
-Windows, a job object that refuses the worker any memory committed past the limit. Elsewhere there is none, and
-the sampled footprint is the only limit.
+Windows, a job object that refuses the worker any memory committed past the limit, and ends the worker when the
+calling process ends, however it ends. Elsewhere there is none, and the sampled footprint is the only limit.
 """
 
 import sys
@@ -35,6 +35,7 @@ if sys.platform == "win32":
     _ASSOCIATE_COMPLETION_PORT = 7  # JobObjectAssociateCompletionPortInformation
     _EXTENDED_LIMITS = 9  # JobObjectExtendedLimitInformation
     _LIMIT_PROCESS_MEMORY = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    _LIMIT_KILL_ON_JOB_CLOSE = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     _MESSAGE_PROCESS_MEMORY_LIMIT = 9  # JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT
     _PROCESS_SET_QUOTA_AND_TERMINATE = 0x0100 | 0x0001  # what assigning a process to a job needs of its handle
     _INVALID_HANDLE = wintypes.HANDLE(-1)
@@ -74,7 +75,11 @@ if sys.platform == "win32":
         """A job object holding one worker process. Past its limit, the worker's
         allocations fail, and the job posts a message to a completion port, which
         is how the calling process learns of it whatever the worker made of the
-        failure: a crash, a MemoryError, or a page drawn without what it lacked."""
+        failure: a crash, a MemoryError, or a page drawn without what it lacked.
+
+        The job ends the worker when its last handle closes, which this process
+        holds: the worker cannot outlive it, even one too busy to see its
+        standard input close."""
 
         def __init__(self, pid: int) -> None:
             self._limit = 0  # bytes, once set
@@ -88,6 +93,7 @@ if sys.platform == "win32":
                         self._job, _ASSOCIATE_COMPLETION_PORT, ctypes.byref(port), ctypes.sizeof(port)
                     )
                 )
+                self._set_limits(0)
                 process = _checked(_kernel32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, False, pid))
                 try:
                     _checked(_kernel32.AssignProcessToJobObject(self._job, process))
@@ -101,15 +107,21 @@ if sys.platform == "win32":
             """Refuse the worker any memory committed past `memory_bytes` from now on."""
             if memory_bytes == self._limit:
                 return
+            self._set_limits(memory_bytes)
+            self._limit = memory_bytes
+
+        def _set_limits(self, memory_bytes: int) -> None:
+            """The job's limits: the worker ends with the job, and is refused memory past `memory_bytes`, unless 0."""
             limits = _ExtendedLimits()
-            limits.BasicLimitInformation.LimitFlags = _LIMIT_PROCESS_MEMORY
+            limits.BasicLimitInformation.LimitFlags = _LIMIT_KILL_ON_JOB_CLOSE | (
+                _LIMIT_PROCESS_MEMORY if memory_bytes else 0
+            )
             limits.ProcessMemoryLimit = memory_bytes
             _checked(
                 _kernel32.SetInformationJobObject(
                     self._job, _EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
                 )
             )
-            self._limit = memory_bytes
 
         def has_refused(self) -> bool:
             """Whether the worker has been refused memory since the last time this was asked."""
@@ -123,7 +135,7 @@ if sys.platform == "win32":
             return refused
 
         def close(self) -> None:
-            """Let go of the job and its port; a second call does nothing. The worker goes on, if it has not ended."""
+            """Let go of the job and its port, which ends the worker if it has not ended; a second call does nothing."""
             for handle in (self._job, self._port):
                 if handle is not None:
                     _kernel32.CloseHandle(handle)

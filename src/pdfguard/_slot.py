@@ -14,7 +14,6 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from multiprocessing.shared_memory import SharedMemory
 from typing import Any, NamedTuple
 
 from pdfguard._errors import PdfError, Stale
@@ -60,6 +59,10 @@ class Limits:
     max_result_mib: int = 64
 
     def __post_init__(self) -> None:
+        for name in ("memory_mib", "recycle_mib", "max_pixels", "max_text_chars", "max_result_mib"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, int):
+                raise TypeError(f"{name} must be an int")
         for name in ("timeout_s", "memory_mib", "max_pixels", "max_text_chars", "max_result_mib"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
@@ -69,26 +72,21 @@ class Limits:
 
 
 class _Resources:
-    """What a slot holds outside this process's own memory, so it can be
-    released when the slot is collected without having been closed."""
+    """What a slot holds outside this process: its worker, so it can be ended
+    when the slot is collected without having been closed."""
 
     def __init__(self) -> None:
         self.worker: WorkerProcess | None = None
-        self.segment: SharedMemory | None = None  # where the worker draws bitmaps
         self.closed = False
-        self.pid = os.getpid()  # the process they belong to: a forked one has only copies of them
+        self.pid = os.getpid()  # the process it belongs to: a forked one has only a copy of it
 
     def close(self) -> None:
         self.closed = True
         if os.getpid() != self.pid:
-            return  # the worker and the segment are the parent's, which goes on using them
-        if self.worker is not None:
-            self.worker.kill()
-            self.worker = None
-        if self.segment is not None:
-            self.segment.close()
-            self.segment.unlink()
-            self.segment = None
+            return  # the worker is the parent's, which goes on using it
+        worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.kill()
 
 
 class _Held(NamedTuple):
@@ -137,7 +135,13 @@ class Remote:
 
     def __exit__(self, *exception: object) -> Any:
         # An exception and its traceback cannot be copied to the worker: it learns only that the block ended.
-        return _ask(self, "call", "__exit__", (None, None, None), {})
+        try:
+            return _ask(self, "call", "__exit__", (None, None, None), {})
+        except Stale:
+            if exception[0] is None:
+                raise
+            # The block's own error may be what lost the worker, and is the one to raise.
+            return False
 
     def __bool__(self) -> bool:
         return _ask(self, "bool")
@@ -173,10 +177,9 @@ _METHODS: dict[str, frozenset[str]] = {}
 class _Request(pickle.Pickler):
     """Pickles a request: a `Remote` goes in as the worker's handle to its object."""
 
-    def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
-        super().__init__(file, protocol=5)
+    def __init__(self, file: io.BytesIO, slot: "Slot", buffers: list[pickle.PickleBuffer]) -> None:
+        super().__init__(file, protocol=5, buffer_callback=buffers.append)
         self.slot = slot
-        self.bound = False  # whether it names an object that only the present worker holds
 
     def persistent_id(self, obj: object) -> int | None:
         if type(obj) is not Remote:
@@ -184,10 +187,8 @@ class _Request(pickle.Pickler):
         held = obj._pdfguard
         if held.slot is not self.slot:
             raise ValueError("the object belongs to another document")
-        if held.generation is not None:
-            if held.generation != self.slot.generation:
-                raise Stale(STALE)
-            self.bound = True
+        if held.generation is not None and held.generation != self.slot.generation:
+            raise Stale(STALE)
         return held.handle
 
 
@@ -231,12 +232,21 @@ class Slot:
         with self._lock:
             self._worker(self._deadline())
 
+    def refuse(self) -> None:
+        """Have every call from now on raise ValueError, and so one still waiting for its turn, without waiting for
+        a call another thread is making."""
+        self._resources.closed = True
+
     def close(self) -> None:
-        """End the worker, once a call another thread is making on it has ended. Every call from now on raises
-        ValueError, and so does one still waiting for its turn."""
-        self._resources.closed = True  # at once: a call still waiting for the lock finds it closed
+        """End the worker, once a call another thread is making on it has ended, after `refuse`."""
+        self.refuse()
         with self._lock:
             self._resources.close()
+
+    @property
+    def busy(self) -> bool:
+        """Whether a call holds the slot now."""
+        return self._lock.locked()
 
     def check(self) -> None:
         """Raise unless the slot can be read through: ValueError once it is closed, RuntimeError in a process
@@ -265,30 +275,14 @@ class Slot:
             worker = self._worker(deadline)
             yield lambda method, *arguments: self._read(worker, index, deadline, method, *arguments)
 
-    def segment(self, size: int) -> SharedMemory:
-        """A shared memory segment of at least `size` bytes, kept for the next bitmap. Only within `reading`."""
-        resources = self._resources
-        if resources.segment is None or resources.segment.size < size:
-            # Let go of the old segment first, so a failure to make the new one leaves none behind.
-            old, resources.segment = resources.segment, None
-            if old is not None:
-                old.close()
-                old.unlink()
-            resources.segment = SharedMemory(create=True, size=size)
-        return resources.segment
-
     def ask(self, op: str, *arguments: Any) -> Any:
         """What the worker answers to a request on its objects: what a `Remote` asks."""
         with self._lock:
             deadline = self._deadline()
-            generation = self.generation
-            buffer = io.BytesIO()
-            pickler = _Request(buffer, self)
-            pickler.dump((op, *arguments))  # raises Stale for an object of a worker that is gone
+            # The worker first: one that died since the last call is replaced, and the request then names objects
+            # of a worker that is gone, which raises Stale.
             worker = self._worker(deadline)
-            if pickler.bound and self.generation != generation:
-                raise Stale(STALE)  # the worker had died since the last call
-            return self._request(worker, None, deadline, buffer.getvalue(), self._result_limit)
+            return self._request(worker, None, deadline, (op, *arguments), self._result_limit)
 
     def methods(self, remote: Remote) -> frozenset[str]:
         type_name = remote._pdfguard.type_name
@@ -315,10 +309,8 @@ class Slot:
 
     def _read(self, worker: WorkerProcess, index: int | None, deadline: float, method: str, *arguments: Any) -> Any:
         """What pdfguard's own reader in `worker` gives for the page."""
-        buffer = io.BytesIO()
         reader = self.fixed(READER, "pdfguard._worker.Reader")
-        _Request(buffer, self).dump(("call", reader, method, arguments, {}))
-        return self._request(worker, index, deadline, buffer.getvalue(), self._reader_limit)
+        return self._request(worker, index, deadline, ("call", reader, method, arguments, {}), self._reader_limit)
 
     def _worker(self, deadline: float) -> WorkerProcess:
         """A worker with this document open: the one from the last call, or a
@@ -340,7 +332,10 @@ class Slot:
         if worker is None:
             worker = resources.worker = take_worker()
             try:
-                self._read(worker, None, deadline, "open", self.source, self.password)
+                # A document given as bytes goes apart from the request, and the worker opens what it receives:
+                # the document is never copied, here or there.
+                source = pickle.PickleBuffer(self.source) if isinstance(self.source, bytes) else self.source
+                self._read(worker, None, deadline, "open", source, self.password)
             except BaseException:
                 # A worker without the document open can answer nothing else.
                 self._retire()
@@ -357,16 +352,21 @@ class Slot:
         self._live = 0
         self._dropped.clear()
 
-    def _request(self, worker: WorkerProcess, index: int | None, deadline: float, request: bytes, limit: int) -> Any:
+    def _request(self, worker: WorkerProcess, index: int | None, deadline: float, request: tuple, limit: int) -> Any:
         """What the worker answers to `request`, made for the page at `index`, in at most `limit` bytes: a longer
         answer raises `ResultTooLarge`. A `PdfError` it raises carries the index."""
-        # The worker reads the header first and apart: the limit, and the handles the caller has dropped.
-        header = pickle.dumps((limit, self._dropped))
-        self._dropped = []
         try:
+            buffer = io.BytesIO()
+            buffers: list[pickle.PickleBuffer] = []  # sent apart, after the request, each as it is
+            _Request(buffer, self, buffers).dump(request)  # raises Stale for an object of a worker that is gone
+            # The worker reads the header first and apart: the limit, the handles the caller has dropped, and how
+            # many buffers follow.
+            header = pickle.dumps((limit, self._dropped, len(buffers)))
+            self._dropped = []
+            messages = [header + buffer.getbuffer(), *(each.raw() for each in buffers)]
             try:
                 # Past the limit, and a MiB for the error that says so, the worker is broken.
-                reply = worker.request(header + request, deadline, self.limits.memory_mib * MIB, limit + MIB)
+                reply = worker.request(messages, deadline, self.limits.memory_mib * MIB, limit + MIB)
             except BaseException:
                 self._retire()  # request() has ended it
                 raise

@@ -36,6 +36,8 @@ if sys.platform == "darwin":
         )
 
     _RUSAGE_INFO_V2 = 2
+    _libproc.proc_pid_rusage.restype = ctypes.c_int
+    _libproc.proc_pid_rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(_RusageInfoV2))
 
     def footprint(pid: int) -> int:
         """Bytes charged to the process `pid`, resident or compressed; 0 once it has exited."""
@@ -45,15 +47,59 @@ if sys.platform == "darwin":
         return info.ri_phys_footprint
 
 elif sys.platform == "win32":
-    import psutil
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _MemoryCounters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX
+        _fields_ = (
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            *(
+                (name, ctypes.c_size_t)
+                for name in (
+                    "PeakWorkingSetSize",
+                    "WorkingSetSize",
+                    "QuotaPeakPagedPoolUsage",
+                    "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage",
+                    "QuotaNonPagedPoolUsage",
+                    "PagefileUsage",
+                    "PeakPagefileUsage",
+                    "PrivateUsage",
+                )
+            ),
+        )
+
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    _kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    _kernel32.K32GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.POINTER(_MemoryCounters), wintypes.DWORD)
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _STILL_ACTIVE = 259
 
     def footprint(pid: int) -> int:
-        """Bytes committed to the process `pid`, in memory or paged out; 0 once it
-        is gone, which on Windows can be a moment after it has exited."""
+        """Bytes committed to the process `pid`, in memory or paged out, as its job's
+        memory limit counts them; 0 once it has exited."""
+        process = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not process:
+            return 0  # gone, and no handle to it is left
         try:
-            return psutil.Process(pid).memory_info().vms
-        except psutil.Error:
-            return 0
+            # A process that has exited is still there while a handle to it is open, as the calling process's is.
+            status = wintypes.DWORD()
+            if not _kernel32.GetExitCodeProcess(process, ctypes.byref(status)) or status.value != _STILL_ACTIVE:
+                return 0
+            counters = _MemoryCounters(cb=ctypes.sizeof(_MemoryCounters))
+            if not _kernel32.K32GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+                return 0
+            return counters.PrivateUsage
+        finally:
+            _kernel32.CloseHandle(process)
 
 else:
 
