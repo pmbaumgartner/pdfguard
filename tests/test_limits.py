@@ -214,7 +214,7 @@ def test_a_reply_before_the_first_sample_is_held_to_the_memory_limit(
 def test_a_worker_refused_memory_between_samples_fails_its_page_and_the_rest_reads(
     pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_process, "POLL_S", 60)  # no sample while the page loads
+    monkeypatch.setattr(_process, "footprint", lambda pid: 0)  # sampling never stops it: only Windows can
     with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(memory_mib=256)) as document:
         with pytest.raises(pdfguard.MemoryExceeded):
             document.text(1)
