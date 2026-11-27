@@ -1,5 +1,5 @@
-"""What the calling process and the worker share: the channel between them, and
-the numbers of the objects that every worker holds."""
+"""What the calling process and the worker share: the channel between them, the
+numbers of the objects that every worker holds, and the bytes of a pixel."""
 
 import sys
 
@@ -16,4 +16,7 @@ PDFIUM = 1  # the pypdfium2 module
 PDF = 2  # the open document, a pypdfium2.PdfDocument
 FIRST = 3  # the lowest handle of an object the calling process came to hold by asking
 
-__all__ = ["FIRST", "PDF", "PDFIUM", "READER", "Channel"]
+# By color, the bytes of one pixel of a bitmap: the calling process sizes it, and the worker draws into it.
+CHANNELS = {"gray": 1, "rgb": 3}
+
+__all__ = ["CHANNELS", "FIRST", "PDF", "PDFIUM", "READER", "Channel"]

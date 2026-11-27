@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pdfguard._errors import Damaged, WorkerLost
 from pdfguard._session import Limits, Session
-from pdfguard._wire import PDF, PDFIUM
+from pdfguard._wire import CHANNELS, PDF, PDFIUM
 
 if TYPE_CHECKING:
     import numpy
@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
 type Color = Literal["gray", "rgb"]
 
-CHANNELS = {"gray": 1, "rgb": 3}
 WHITE = 0xFF  # every byte of a white pixel, in either color: there is no alpha
 MODES = {"gray": "L", "rgb": "RGB"}  # Pillow's, by color
 

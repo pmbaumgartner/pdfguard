@@ -40,16 +40,16 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
 from pdfguard._errors import Damaged, Encrypted, ResultTooLarge, TextTooLong
-from pdfguard._wire import FIRST, PDF, PDFIUM, READER, Channel
+from pdfguard._wire import CHANNELS, FIRST, PDF, PDFIUM, READER, Channel
 
 # Annotations are drawn, as viewers show them. The limited image cache drops
 # decoded images while the page is drawn instead of keeping them all until it
 # closes: a page of 400 images peaked at 304 MiB with it and 698 MiB without.
 RENDER_FLAGS = raw.FPDF_ANNOT | raw.FPDF_RENDER_LIMITEDIMAGECACHE
-# By color: the bitmap format, its bytes per pixel, and the flags that give it.
+# By color: the bitmap format, and the flags that give it.
 FORMATS = {
-    "gray": (raw.FPDFBitmap_Gray, 1, raw.FPDF_GRAYSCALE),
-    "rgb": (raw.FPDFBitmap_BGR, 3, raw.FPDF_REVERSE_BYTE_ORDER),
+    "gray": (raw.FPDFBitmap_Gray, raw.FPDF_GRAYSCALE),
+    "rgb": (raw.FPDFBitmap_BGR, raw.FPDF_REVERSE_BYTE_ORDER),
 }
 PDFIUM_PACKAGES = {"pypdfium2", "pypdfium2_raw"}
 # Packages whose objects are never copied to the calling process: pypdfium2's
@@ -124,7 +124,8 @@ class Reader:
     def render(self, index: int, width: int, height: int, color: str, segment: str) -> None:
         """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels,
         over the white the calling process has filled them with."""
-        bitmap_format, channels, color_flags = FORMATS[color]
+        bitmap_format, color_flags = FORMATS[color]
+        channels = CHANNELS[color]
         document, index = self.page(index)
         with closing(document[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
@@ -227,27 +228,25 @@ class Server:
 
     def __init__(self) -> None:
         self.objects: dict[int, Any] = {PDFIUM: pdfium}
-        self.reader = self.objects[READER] = Reader(self.objects)
+        self.objects[READER] = Reader(self.objects)
         self.handles = itertools.count(FIRST)
 
     def answer(self, request: bytes) -> bytes:
         stream = io.BytesIO(request)
-        # The header comes first and apart, to be read even if the rest cannot be: the most bytes a reply to a call
-        # on pypdfium2's API may be, and the handles the calling process has dropped.
+        # The header comes first and apart, to be read even if the rest cannot be: the most bytes the reply may be,
+        # and the handles the calling process has dropped.
         limit, dropped = pickle.load(stream)
         for handle in dropped:
             self.objects.pop(handle, None)
         held: list[int] = []
-        ours = False  # a call on pdfguard's own reader, whose replies have limits of their own
         try:
             op, *arguments = Request(stream, self.objects).load()
-            ours = op == "call" and arguments[0] is self.reader
             reply, held = self.gives(OPERATIONS[op](*arguments))
         except pdfium.PdfiumError as error:
             reply = raises(Damaged(str(error)))
         except Exception as error:
             reply = raises(error)
-        if not ours and len(reply) > limit:
+        if len(reply) > limit:
             self.release(held)
             return raises(ResultTooLarge(f"the result is {len(reply)} bytes when copied, over the limit of {limit}"))
         return reply

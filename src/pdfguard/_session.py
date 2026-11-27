@@ -207,10 +207,10 @@ class Session:
         self.limits = limits
         recycle = limits.recycle_mib
         self._recycle = (limits.memory_mib // 2 if recycle is None else recycle) * MIB
+        # The most bytes a reply may be: to a call on pypdfium2's API, the result limit; to one on pdfguard's own
+        # reader, enough for a page's text, which is bounded by its own limit at 4 bytes a character at most.
         self._result_limit = limits.max_result_mib * MIB
-        # The most bytes a worker sends, unless it is broken. A page's text is bounded by its own limit, at most
-        # 4 bytes a character, not by the result limit.
-        self._reply_limit = max(self._result_limit, 4 * limits.max_text_chars) + MIB
+        self._read_limit = 4 * limits.max_text_chars + MIB
         self._lock = threading.Lock()
         self._resources = _Resources()
         self._finalizer = weakref.finalize(self, self._resources.close)
@@ -281,7 +281,7 @@ class Session:
             worker = self._worker(deadline)
             if pickler.bound and self.generation != generation:
                 raise Stale(STALE)  # the worker had died since the last call
-            return self._request(worker, None, deadline, buffer.getvalue())
+            return self._request(worker, None, deadline, buffer.getvalue(), self._result_limit)
 
     def methods(self, remote: Remote) -> frozenset[str]:
         kind = remote._pdfguard.kind
@@ -310,7 +310,7 @@ class Session:
         buffer = io.BytesIO()
         reader = self.shared(READER, "pdfguard._worker.Reader")
         _Request(buffer, self).dump(("call", reader, method, arguments, {}))
-        return self._request(worker, index, deadline, buffer.getvalue())
+        return self._request(worker, index, deadline, buffer.getvalue(), self._read_limit)
 
     def _worker(self, deadline: float) -> WorkerProcess:
         """A worker with this document open: the one from the last call, or a
@@ -349,16 +349,16 @@ class Session:
         self._live = 0
         self._released.clear()
 
-    def _request(self, worker: WorkerProcess, index: int | None, deadline: float, request: bytes) -> Any:
-        """What the worker answers to `request`, made for the page at `index`. A `PdfError` it raises carries the
-        index."""
-        # The worker reads the header first and apart: the most bytes a reply to a call on pypdfium2's API may
-        # be, and the handles the caller has dropped.
-        header = pickle.dumps((self._result_limit, self._released))
+    def _request(self, worker: WorkerProcess, index: int | None, deadline: float, request: bytes, limit: int) -> Any:
+        """What the worker answers to `request`, made for the page at `index`, in at most `limit` bytes: a longer
+        answer raises `ResultTooLarge`. A `PdfError` it raises carries the index."""
+        # The worker reads the header first and apart: the limit, and the handles the caller has dropped.
+        header = pickle.dumps((limit, self._released))
         self._released = []
         try:
             try:
-                reply = worker.request(header + request, deadline, self.limits.memory_mib * MIB, self._reply_limit)
+                # Past the limit, and a MiB for the error that says so, the worker is broken.
+                reply = worker.request(header + request, deadline, self.limits.memory_mib * MIB, limit + MIB)
             except BaseException:
                 self._give_up()  # request() has ended it
                 raise
