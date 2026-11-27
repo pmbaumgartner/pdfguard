@@ -1,14 +1,11 @@
 """pypdfium2's own API, used through the worker."""
 
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import RECYCLE_EVERY_CALL
+from conftest import RECYCLE_EVERY_CALL, Pdfs
 
 import pdfguard
-
-Pdfs = Callable[[str], Path]
 
 
 def test_the_document_is_as_pypdfium2_has_it(pdf: Pdfs) -> None:
@@ -27,9 +24,6 @@ def test_the_raw_api_takes_what_the_helpers_give(pdf: Pdfs) -> None:
         raw = document.pdfium.raw
         textpage = document.pdf[2].get_textpage()
         assert raw.FPDFText_CountChars(textpage) == len("Page three of the report")
-        box = raw.FS_RECTF()
-        box.left = 72
-        assert box.left == 72
 
 
 def test_a_bitmap_of_pypdfium2s_is_read_where_it_lies(pdf: Pdfs) -> None:

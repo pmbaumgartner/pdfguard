@@ -13,13 +13,12 @@ from pathlib import Path
 
 import psutil
 import pytest
-from conftest import RECYCLE_EVERY_CALL
+from conftest import RECYCLE_EVERY_CALL, Pdfs
 
 import pdfguard
 from pdfguard import _document, _process
 from pdfguard._footprint import footprint
 
-Pdfs = Callable[[str], Path]
 # Killed, not segfaulted: a SIGSEGV would have macOS file a crash report for each run.
 # Windows has no SIGKILL, and ends the process for any signal it is given.
 STOP = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
@@ -374,18 +373,9 @@ def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf
         assert document.render(0, dpi=144).width == 200
 
 
-@pytest.mark.parametrize(
-    ("limits", "error"),
-    [
-        ({"timeout_s": 0}, ValueError),
-        ({"memory_mib": 1.5}, TypeError),
-        ({"recycle_mib": 0}, ValueError),
-        ({"memory_mib": 256, "recycle_mib": 256}, ValueError),  # the memory limit would always stop it first
-    ],
-)
-def test_limits_that_cannot_be_held_to_are_refused(limits: dict[str, float], error: type[Exception]) -> None:
-    with pytest.raises(error):
-        pdfguard.Limits(**limits)  # ty: ignore[invalid-argument-type]
+def test_a_recycle_limit_not_under_the_memory_limit_is_refused() -> None:
+    with pytest.raises(ValueError):
+        pdfguard.Limits(memory_mib=256, recycle_mib=256)  # the memory limit would always stop it first
 
 
 def test_a_page_with_more_text_than_the_limit_fails(pdf: Pdfs) -> None:

@@ -11,6 +11,7 @@ import pdfguard
 DATA = Path(__file__).parent / "data"
 # Where pdfguard._cap.MemoryCap has the OS refuse a worker memory past the limit, which sampling then only backs up.
 MEMORY_CAPPED = sys.platform == "win32"
+Pdfs = Callable[[str], Path]  # the `pdf` fixture's type
 # Any worker holds more than 1 MiB: each call starts with a new worker, unless the caller holds objects of the last.
 RECYCLE_EVERY_CALL = pdfguard.Limits(recycle_mib=1)
 
@@ -23,7 +24,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 
 @pytest.fixture(scope="session")
-def pdf(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Path]:
+def pdf(tmp_path_factory: pytest.TempPathFactory) -> Pdfs:
     """The path of a test PDF by name: one `pdfs` builds, written once a session."""
     directory = tmp_path_factory.mktemp("pdfs")
 

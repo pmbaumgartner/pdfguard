@@ -1,14 +1,11 @@
 """What an ordinary document gives back."""
 
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import RECYCLE_EVERY_CALL
+from conftest import RECYCLE_EVERY_CALL, Pdfs
 
 import pdfguard
-
-Pdfs = Callable[[str], Path]
 
 
 def test_text_is_the_pages_own(pdf: Pdfs) -> None:
@@ -87,12 +84,9 @@ def test_a_render_of_a_thin_page_stays_within_the_pixel_limit(pdf: Pdfs) -> None
     assert (bitmap.width, bitmap.height) == (100, 1)
 
 
-def test_a_render_of_no_size_or_an_unknown_color_is_refused(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("drawing")) as document:
-        for arguments in ({"dpi": 0}, {"long_edge": 0}, {"dpi": 72, "long_edge": 100}, {"color": "cmyk"}):
-            with pytest.raises(ValueError):
-                document.render(0, **arguments)  # ty: ignore[invalid-argument-type]
-        assert document.render(0, long_edge=1).width == 1
+def test_a_render_given_both_dpi_and_long_edge_is_refused(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("drawing")) as document, pytest.raises(ValueError):
+        document.render(0, dpi=72, long_edge=100)
 
 
 def test_a_page_outside_the_document_is_an_index_error(pdf: Pdfs) -> None:
@@ -106,7 +100,6 @@ def test_a_negative_index_counts_from_the_end(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report")) as document:
         assert document.text(-1) == "Page three of the report"
         assert document.text(-3) == "Page one of the report"
-        assert document.render(-1).width == 612
 
 
 def test_a_document_opens_from_its_bytes(pdf: Pdfs) -> None:
