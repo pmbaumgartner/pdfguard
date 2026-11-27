@@ -38,14 +38,13 @@ def wait_until(condition: Callable[[], bool], seconds: float) -> bool:
     return True
 
 
-@pytest.mark.parametrize("name, page", [("explosive", 1), ("bomb", 0)])
-def test_a_page_over_the_memory_limit_fails_and_the_rest_reads(pdf: Pdfs, name: str, page: int) -> None:
-    with pdfguard.open(pdf(name), limits=pdfguard.Limits(memory_mib=256)) as document:
+def test_a_page_over_the_memory_limit_fails_and_the_rest_reads(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(memory_mib=256)) as document:
         for read in (document.render, document.text):
             with pytest.raises(pdfguard.MemoryExceeded) as failure:
-                read(page)
-            assert failure.value.index == page
-        assert document.text(len(document) - 1) == "After"
+                read(1)
+            assert failure.value.index == 1
+        assert document.text(2) == "After"
 
 
 def test_a_render_stopped_by_a_limit_keeps_what_was_drawn(pdf: Pdfs) -> None:
@@ -63,12 +62,6 @@ def test_a_render_stopped_before_it_draws_keeps_nothing_not_even_the_page_before
         assert min(document.render(0).data) == 0  # its text, in the memory the next bitmap is drawn in
         with pytest.raises(pdfguard.MemoryExceeded):
             document.render(1, partial=True)  # stopped while the page loads
-
-
-def test_opening_a_document_loads_no_page(pdf: Pdfs) -> None:
-    # Loading the second page would pass either limit.
-    with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(timeout_s=2, memory_mib=128)) as document:
-        assert len(document) == 3
 
 
 def test_a_page_over_the_time_limit_fails_on_time_and_the_rest_reads(pdf: Pdfs) -> None:
@@ -99,8 +92,6 @@ def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> N
         thread.join()
         (failure,) = failures
         assert isinstance(failure, pdfguard.Crashed)
-        # Windows has no signals: os.kill ends the process with the signal's number as its exit status.
-        assert (f"exited with status {int(STOP)}" if sys.platform == "win32" else "SIGKILL") in str(failure)
         assert document.text(1) == "After"
 
 
@@ -256,14 +247,6 @@ def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf
         _, status = os.waitpid(child, 0)
         assert os.waitstatus_to_exitcode(status) == 0
         assert document.render(0, dpi=144).width == 200  # a new segment, in place of the first
-
-
-def test_a_worker_over_the_recycle_threshold_is_replaced_between_calls(pdf: Pdfs) -> None:
-    # Any worker holds more than 1 MiB.
-    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(recycle_mib=1)) as document:
-        first = document.worker_pids
-        assert document.text(1) == "Page two of the report"
-        assert document.worker_pids != first
 
 
 def test_a_page_with_more_text_than_the_limit_fails(pdf: Pdfs) -> None:

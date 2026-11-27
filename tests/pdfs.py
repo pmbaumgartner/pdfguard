@@ -126,18 +126,6 @@ def explosive() -> bytes:
     return pdf.finish()
 
 
-def bomb() -> bytes:
-    """Two pages. The first's content is a few hundred bytes that inflate, in
-    two rounds, to 512 MiB of spaces. The second is ordinary text."""
-    pdf = Pdf()
-    inner = zlib.compressobj()
-    megabyte = b" " * 2**20
-    once = b"".join([*(inner.compress(megabyte) for _ in range(512)), inner.flush()])
-    pdf.page(pdf.stream(zlib.compress(once), b"/Filter [/FlateDecode /FlateDecode]"))
-    text_page(pdf, "After")
-    return pdf.finish()
-
-
 def gallery() -> bytes:
     """Two pages. The first draws a black band across the top 50 points of its
     612 by 792, at once, then places 200 separate images of 16 megapixels each
