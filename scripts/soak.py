@@ -79,8 +79,8 @@ def read(path: Path, limits: pdfguard.Limits, long_edge: int) -> Outcome:
                 break
             began = time.perf_counter()
             try:
-                document.guard.render(index, long_edge=long_edge)
-                document.guard.text(index)
+                document.render(index, long_edge=long_edge)
+                document.text(index)
             except pdfguard.PdfError as error:
                 failed_in_a_row += 1
                 outcome.pages[type(error).__name__] += 1

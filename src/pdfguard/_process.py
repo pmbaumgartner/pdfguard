@@ -16,7 +16,7 @@ import time
 from collections import deque
 from contextlib import suppress
 
-from pdfguard._errors import Crashed, MemoryExceeded, Timeout
+from pdfguard._errors import Crashed, MemoryExceeded, TimedOut
 from pdfguard._footprint import footprint
 from pdfguard._wire import Channel
 
@@ -57,7 +57,7 @@ class WorkerProcess:
     def request(self, message: bytes, deadline: float, memory_bytes: int, reply_limit_bytes: int) -> bytes:
         """The worker's reply to `message`, of at most `reply_limit_bytes`. A
         worker that runs past `deadline` or holds more than `memory_bytes` is
-        killed, and raises `Timeout` or `MemoryExceeded`; one that dies, or
+        killed, and raises `TimedOut` or `MemoryExceeded`; one that dies, or
         whose reply is longer, raises `Crashed`. No worker outlives an
         exception from here."""
         try:
@@ -70,7 +70,7 @@ class WorkerProcess:
                     if self.footprint > memory_bytes:
                         raise MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
                     if time.monotonic() > deadline:
-                        raise Timeout("no answer within the time limit")
+                        raise TimedOut("no answer within the time limit")
                     if ready:
                         break
                 reply = self.channel.recv_bytes(reply_limit_bytes)

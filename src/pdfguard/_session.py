@@ -17,12 +17,12 @@ from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, NamedTuple
 
-from pdfguard._errors import Lost, PdfError
+from pdfguard._errors import PdfError, Stale
 from pdfguard._process import WorkerProcess, started
 from pdfguard._wire import READER
 
 MIB = 2**20
-LOST = "the object was in a worker that is gone; get it again from the document"
+STALE = "the object was in a worker that is gone; get it again from the document"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,13 +35,13 @@ class Limits:
     what it allocates between two samples before it is stopped.
 
     A worker keeps some memory from every page it has read. Between calls, one
-    holding more than `recycle_mib` (half of `memory_mib` unless given) is
-    replaced, so a long document doesn't creep up to the limit. One whose
-    objects the caller still holds is left alone.
+    holding more than `recycle_mib` (half of `memory_mib` unless given, and
+    less than it) is replaced, so a long document doesn't creep up to the
+    limit. One whose objects the caller still holds is left alone.
 
-    `max_pixels` bounds a bitmap from `Guard.render`: a render that asks for
-    more gets a smaller bitmap of the same shape. `max_text_chars` bounds the
-    text of a page from `Guard.text`: a page with more fails.
+    `max_pixels` bounds a bitmap from `Document.render`: a render that asks
+    for more gets a smaller bitmap of the same shape. `max_text_chars` bounds
+    the text of a page from `Document.text`: a page with more fails.
     `max_result_mib` bounds what one call on pypdfium2's own API may copy back
     from the worker: a call that gives more fails.
     """
@@ -57,8 +57,9 @@ class Limits:
         for name in ("timeout_s", "memory_mib", "max_pixels", "max_text_chars", "max_result_mib"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
-        if self.recycle_mib is not None and not self.recycle_mib > 0:
-            raise ValueError("recycle_mib must be positive")
+        if self.recycle_mib is not None and not 0 < self.recycle_mib < self.memory_mib:
+            # At memory_mib or over, the memory limit would always stop the worker first.
+            raise ValueError("recycle_mib must be positive and less than memory_mib")
 
 
 class _Resources:
@@ -96,7 +97,7 @@ class _Held(NamedTuple):
 class Remote:
     """An object in a document's worker: the pypdfium2 module, the document as
     pypdfium2 has it, or anything a call on those gave back that could not be
-    copied here.
+    copied here. `isinstance(value, pdfguard.Remote)` tells it from a copy.
 
     Reading an attribute, setting one, calling, indexing and iterating all
     happen in the worker, each as one call within the document's limits.
@@ -179,7 +180,7 @@ class _Request(pickle.Pickler):
             raise ValueError("the object belongs to another document")
         if held.worker is not None:
             if held.worker != self.session.generation:
-                raise Lost(LOST)
+                raise Stale(STALE)
             self.bound = True
         return held.handle
 
@@ -200,8 +201,8 @@ class Session:
     the caller holds from it, and the calls on it, which take turns. A `Document` has one for each of its
     workers."""
 
-    def __init__(self, path: str, password: str | None, limits: Limits) -> None:
-        self.path = path
+    def __init__(self, source: str | bytes, password: str | None, limits: Limits) -> None:
+        self.source = source  # the file's absolute path, or the document itself
         self.password = password
         self.limits = limits
         recycle = limits.recycle_mib
@@ -247,14 +248,15 @@ class Session:
         return None if worker is None else worker.process.pid
 
     @contextmanager
-    def reading(self, page: int) -> Generator[Callable[..., Any]]:
-        """`read(method, *arguments)`, which calls a method of pdfguard's own reader in the worker for `page`.
+    def reading(self, index: int) -> Generator[Callable[..., Any]]:
+        """`read(method, *arguments)`, which calls a method of pdfguard's own reader in the worker for the page at
+        `index`.
         Every call through it is made within one time limit and in one worker, and no other call on the session
         comes between them."""
         with self._lock:
             deadline = self._deadline()
             worker = self._worker(deadline)
-            yield lambda method, *arguments: self._read(worker, page, deadline, method, *arguments)
+            yield lambda method, *arguments: self._read(worker, index, deadline, method, *arguments)
 
     def segment(self, size: int) -> SharedMemory:
         """A shared memory segment of at least `size` bytes, kept for the next bitmap. Only within `reading`."""
@@ -275,10 +277,10 @@ class Session:
             generation = self.generation
             buffer = io.BytesIO()
             pickler = _Request(buffer, self)
-            pickler.dump((op, *arguments))  # raises Lost for an object of a worker that is gone
+            pickler.dump((op, *arguments))  # raises Stale for an object of a worker that is gone
             worker = self._worker(deadline)
             if pickler.bound and self.generation != generation:
-                raise Lost(LOST)  # the worker had died since the last call
+                raise Stale(STALE)  # the worker had died since the last call
             return self._request(worker, None, deadline, buffer.getvalue())
 
     def methods(self, remote: Remote) -> frozenset[str]:
@@ -303,12 +305,12 @@ class Session:
     def _deadline(self) -> float:
         return time.monotonic() + self.limits.timeout_s
 
-    def _read(self, worker: WorkerProcess, page: int | None, deadline: float, method: str, *arguments: Any) -> Any:
+    def _read(self, worker: WorkerProcess, index: int | None, deadline: float, method: str, *arguments: Any) -> Any:
         """What pdfguard's own reader in `worker` gives for the page."""
         buffer = io.BytesIO()
         reader = self.shared(READER, "pdfguard._worker.Reader")
         _Request(buffer, self).dump(("call", reader, method, arguments, {}))
-        return self._request(worker, page, deadline, buffer.getvalue())
+        return self._request(worker, index, deadline, buffer.getvalue())
 
     def _worker(self, deadline: float) -> WorkerProcess:
         """A worker with this document open: the one from the last call, or a
@@ -330,7 +332,7 @@ class Session:
         if worker is None:
             worker = resources.worker = started()
             try:
-                self._read(worker, None, deadline, "open", self.path, self.password)
+                self._read(worker, None, deadline, "open", self.source, self.password)
             except BaseException:
                 # A worker without the document open can answer nothing else.
                 self._give_up()
@@ -347,8 +349,9 @@ class Session:
         self._live = 0
         self._released.clear()
 
-    def _request(self, worker: WorkerProcess, page: int | None, deadline: float, request: bytes) -> Any:
-        """What the worker answers to `request`, made for `page`. A `PdfError` it raises carries the page."""
+    def _request(self, worker: WorkerProcess, index: int | None, deadline: float, request: bytes) -> Any:
+        """What the worker answers to `request`, made for the page at `index`. A `PdfError` it raises carries the
+        index."""
         # The worker reads the header first and apart: the most bytes a reply to a call on pypdfium2's API may
         # be, and the handles the caller has dropped.
         header = pickle.dumps((self._result_limit, self._released))
@@ -364,5 +367,5 @@ class Session:
                 raise value
             return value
         except PdfError as error:
-            error.page = page
+            error.index = index
             raise

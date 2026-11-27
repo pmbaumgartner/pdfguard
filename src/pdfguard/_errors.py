@@ -3,24 +3,30 @@ nothing here imports pypdfium2."""
 
 
 class PdfError(Exception):
-    """A document or page that could not be read. `page` is the page's index,
-    or None when the failure is the document's, or came of a call on
-    pypdfium2's own API."""
+    """A document or page that could not be read. `index` is the page's index,
+    as the call was given it, or None when the failure is the document's, or
+    came of a call on pypdfium2's own API."""
 
-    def __init__(self, detail: str, page: int | None = None) -> None:
+    def __init__(self, detail: str, index: int | None = None) -> None:
         super().__init__(detail)
-        self.page = page
+        self.index = index
 
 
-class Timeout(PdfError):
+class WorkerLost(PdfError):
+    """The call ended its worker: every object the caller held from it is now
+    `Stale`, and the next call starts another. A `Document.render(...,
+    partial=True)` gives what had been drawn instead."""
+
+
+class TimedOut(WorkerLost):
     """The call ran past `Limits.timeout_s`."""
 
 
-class MemoryExceeded(PdfError):
+class MemoryExceeded(WorkerLost):
     """The worker held more than `Limits.memory_mib`."""
 
 
-class Crashed(PdfError):
+class Crashed(WorkerLost):
     """The worker process died: PDFium crashed, or something outside killed it."""
 
 
@@ -41,5 +47,5 @@ class ResultTooLarge(PdfError):
     """A call on pypdfium2's own API gave back more than `Limits.max_result_mib`."""
 
 
-class Lost(PdfError):
+class Stale(PdfError):
     """The object was in a worker that has since been replaced: get another from `Document.pdf`."""

@@ -6,9 +6,9 @@ pdfguard runs PDFium in worker processes, one for each document unless you open 
 time limit and a memory limit. A page that hangs, runs out of memory or crashes PDFium raises an exception
 instead of taking your process with it, and the rest of the document stays readable.
 
-pdfguard's own two methods, for page text and page bitmaps, are in `document.guard`, and the
-rest of pypdfium2 is in `document.pdf`, as it is, running in the worker. It runs on macOS, Linux and Windows
-and needs Python 3.13 or later.
+pdfguard's own two methods, `document.text` and `document.render`, read a page by its index, and the rest of
+pypdfium2 is in `document.pdf`, as it is, running in the worker under the same limits. It runs on macOS, Linux
+and Windows and needs Python 3.13 or later.
 
 ```python
 import pdfguard
@@ -16,18 +16,24 @@ import pdfguard
 with pdfguard.open("report.pdf") as document:
     # By index, where pypdfium2 would have you iterate over pages: a page belongs to its worker and is lost
     # with it, but an index reads the same page in the worker that replaces it.
-    for index in range(len(document)):
+    for index in range(len(document)):  # len() asks the worker, and can fail as any call can
         try:
-            text = document.guard.text(index)
-            bitmap = document.guard.render(index, long_edge=1024)  # or dpi=150; color="rgb"
+            text = document.text(index)
+            bitmap = document.render(index, long_edge=1024, color="gray")  # or dpi=150; color="rgb"
         except pdfguard.PdfError as error:
             ...  # this page only: the next one reads as usual
 
     title = document.pdf.get_metadata_value("Title")  # pypdfium2's own API, in the worker too
 ```
 
+A negative index counts from the end, as in a list.
+
+A file is opened by its path. A document you already have in memory opens from its `bytes`, which each
+worker is given a copy of: `pdfguard.open(response.content)`.
+
 A `Bitmap` has `width`, `height`, `color` and `data`: the rows from the top, without padding, one byte a pixel
-for `"gray"` and three for `"rgb"`. The page is drawn on white, with its annotations and form fields.
+for `"gray"` and three for `"rgb"`. `render` draws in gray unless you pass `color="rgb"`, where pypdfium2
+draws in color. The page is drawn on white, with its annotations and form fields.
 
 It is not pypdfium2's `PdfBitmap`, which holds its pixels in the worker, where they would be lost with it
 and could be read only through calls into it. A `Bitmap`'s pixels are `bytes` in your process, drawn by the
@@ -44,7 +50,7 @@ array = bitmap.to_numpy()  # height x width, x 3 for "rgb"; needs numpy
 
 A page that passes a limit only while it is drawn often draws within it at a smaller size, and otherwise can
 still give part of a picture. `render(index, ..., partial=True)`, when its worker is stopped or dies while
-drawing (`Timeout`, `MemoryExceeded`, `Crashed`), gives back what PDFium had drawn by then, on white, as a
+drawing (a `WorkerLost`), gives back what PDFium had drawn by then, on white, as a
 `Bitmap` as large as the one asked for, whose `complete` is false. It raises as usual when nothing had been
 drawn, as for a page stopped inside the decoding of one large image, and for every other failure.
 
@@ -53,10 +59,10 @@ them in turn:
 
 ```python
 try:
-    bitmap = document.guard.render(index, long_edge=1024)
-except pdfguard.PdfError:
+    bitmap = document.render(index, long_edge=1024)
+except pdfguard.WorkerLost:
     # Stopped again, it gives what it had drawn, with bitmap.complete false.
-    bitmap = document.guard.render(index, long_edge=256, partial=True)
+    bitmap = document.render(index, long_edge=256, partial=True)
 ```
 
 A page's text needs neither: it reads even where drawing fails.
@@ -76,12 +82,12 @@ already keeps every processor busy. Each idle worker holds about 20 MiB, and `pd
 
 ```python
 with pdfguard.open("long.pdf", workers=4) as document, ThreadPoolExecutor(4) as pool:
-    bitmaps = list(pool.map(document.guard.render, range(len(document))))
+    bitmaps = list(pool.map(document.render, range(len(document))))
 ```
 
-The other workers start when they are first needed. Each opens the file itself and has the limits to itself,
-so four workers may hold four times `memory_mib`. `document.pdf` is the first worker's alone: the others read
-the file as it is on disk, without what you changed through `pdf`. With one thread reading at a time every
+The other workers start when they are first needed. Each opens the document itself and has the limits to
+itself, so four workers may hold four times `memory_mib`. `document.pdf` is the first worker's alone: the others
+read the file as it is on disk, or the bytes it was opened from, without what you changed through `pdf`. With one thread reading at a time every
 call goes to the first worker, and nothing differs from `workers=1`.
 
 ## The rest of pypdfium2
@@ -113,18 +119,19 @@ it stands for and anything else as a copy.
 
 This is where it differs from pypdfium2 in your own process:
 
-- A call that fails with `Timeout`, `MemoryExceeded` or `Crashed` takes the worker's objects with it: every
-  page, text page or bitmap you held from it raises `Lost`. `document.pdf`, `document.pdfium` and
-  `document.guard` go on working, in a new worker that has opened the file again. Changes you had made to the
-  document in memory are not in it.
+- A call that fails with a `WorkerLost` (`TimedOut`, `MemoryExceeded` or `Crashed`) takes the worker's objects
+  with it: every page, text page or bitmap you held from it raises `Stale`. `document.pdf`, `document.pdfium`,
+  `document.text` and `document.render` go on working, in a new worker that has opened the document again.
+  Changes you had made to the document in memory are not in it.
 - Each call has the time limit to itself, so a page read in three calls may take three times `timeout_s`.
 - A worker is not replaced for `recycle_mib` while you hold objects from it. Let pages go when you are done
   with them.
-- `isinstance(page, pypdfium2.PdfPage)` is false, and an object you pass in, such as a buffer to save into,
-  reaches the worker as a copy.
+- `isinstance(page, pypdfium2.PdfPage)` is false; `isinstance(page, pdfguard.Remote)` is true of every
+  stand-in, and of nothing that was copied. An object you pass in, such as a buffer to save into, reaches the
+  worker as a copy.
 - The document is opened with `init_forms()` called, so that form fields are drawn. Leave closing it to
   `document.close()`.
-- A bitmap is quicker through `document.guard.render`, which draws into shared memory. See the costs below.
+- A bitmap is quicker through `document.render`, which draws into shared memory. See the costs below.
 
 ## Limits
 
@@ -134,34 +141,36 @@ pdfguard.open(path, limits=pdfguard.Limits(timeout_s=5, memory_mib=512))
 
 | Limit            | Default    | When it is passed                                                               |
 | ---------------- | ---------- | ------------------------------------------------------------------------------- |
-| `timeout_s`      | 10         | The call raises `Timeout`, and the worker is replaced.                          |
+| `timeout_s`      | 10         | The call raises `TimedOut`, and the worker is replaced.                         |
 | `memory_mib`     | 1024       | The call raises `MemoryExceeded`, and the worker is replaced.                   |
 | `recycle_mib`    | half of it | Between calls, the worker is replaced if you hold nothing of it. No call fails. |
-| `max_pixels`     | 16,000,000 | `document.guard.render` gives a smaller bitmap, in the same shape.              |
-| `max_text_chars` | 1,000,000  | `document.guard.text` raises `TextTooLong`.                                     |
+| `max_pixels`     | 16,000,000 | `document.render` gives a smaller bitmap, in the same shape.                    |
+| `max_text_chars` | 1,000,000  | `document.text` raises `TextTooLong`.                                           |
 | `max_result_mib` | 64         | A call on pypdfium2's API raises `ResultTooLarge`. The worker stays.            |
 
 The time limit covers one call, including a new worker and reopening the document if the call needs them.
 Memory is sampled every 20 ms, so a worker can pass the limit by what it allocates in that time before it is
 stopped. A worker's memory is what its system charges the process with: the physical footprint on macOS,
-resident and swapped memory on Linux, the commit charge on Windows.
+resident and swapped memory on Linux, the commit charge on Windows. `recycle_mib` must be less than
+`memory_mib`, which would otherwise always stop the worker first.
 
-`document.worker_pid` is the process ID of the worker serving the document now, the first with `workers=`, or
-`None` between workers: to watch it from outside, or to see when it was replaced.
+`document.worker_pids` are the process IDs of the workers serving the document now, the first worker's first,
+without one that was lost and not yet replaced: to watch them from outside, or to see when one was replaced.
 
 ## Errors
 
-All are subclasses of `PdfError`. From `document.guard.text` and `document.guard.render` they carry the index
-of the page as `page`; from anything else `page` is `None`.
+All are subclasses of `PdfError`. From `document.text` and `document.render` they carry the page's index, as
+the call was given it, as `index`; from anything else `index` is `None`.
 
-- `Timeout`, `MemoryExceeded`: a limit was passed.
-- `Crashed`: the worker died, which is what a crash in PDFium looks like from here.
+- `WorkerLost`: the call ended its worker, and the next call starts another. It is one of these three:
+  - `TimedOut`, `MemoryExceeded`: a limit was passed.
+  - `Crashed`: the worker died, which is what a crash in PDFium looks like from here.
 - `Encrypted`: the document needs a password (`pdfguard.open(path, password=...)`).
 - `Damaged`: PDFium cannot read the document or the page. A `PdfiumError` from a call on pypdfium2's API
   arrives as this.
 - `TextTooLong`: the page has more text than `max_text_chars`.
 - `ResultTooLarge`: a call on pypdfium2's API gave back more than `max_result_mib`.
-- `Lost`: the object was in a worker that has since been replaced.
+- `Stale`: the object was in a worker that has since been replaced.
 
 A file that is missing or unreadable raises the usual `OSError`. Any other exception from a call on
 pypdfium2's API, such as a `ValueError` or a `ctypes.ArgumentError` for a bad argument, is raised in your
@@ -177,9 +186,9 @@ On an 8 GB Apple M1:
   none. From four threads it took 28 ms with 4 kept ready and 33 ms with none.
 - A 350-page document read from four threads was drawn in 1.13 s with one worker, 0.64 s with two and 0.53 s
   with four, and its text read in 0.25, 0.16 and 0.10 s.
-- A call adds about 0.06 ms, on either API. A page's text is one call through `document.guard.text`
+- A call adds about 0.06 ms, on either API. A page's text is one call through `document.text`
   and three through pypdfium2's API.
-- `document.guard.render` draws into shared memory, so a bitmap's size adds only a fill with white before
+- `document.render` draws into shared memory, so a bitmap's size adds only a fill with white before
   drawing and the copy into `bytes` after. A 23 MB bitmap of a simple page takes 6 ms that way and 63 ms as
   `page.render(scale=4).to_pil()`, which copies the image through a pipe. One of 1024 pixels in gray takes
   0.4 ms and 1.7 ms.

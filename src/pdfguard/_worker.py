@@ -77,21 +77,22 @@ def shared_pixels(segment: str, size: int) -> Generator[int]:
 
 
 class Reader:
-    """pdfguard's own reading of the document: what `Guard.render` and `Guard.text` ask for."""
+    """pdfguard's own reading of the document: what `Document.render` and `Document.text` ask for."""
 
     def __init__(self, objects: dict[int, Any]) -> None:
         self.objects = objects
 
-    def open(self, path: str, password: str | None) -> None:
-        """Open the document, to be held under the handle PDF."""
-        # pypdfium2's own error for a file it cannot find has no errno, where this one is the usual.
-        with open(path, "rb"):
-            pass
+    def open(self, source: str | bytes, password: str | None) -> None:
+        """Open the document, a file's path or the document itself, to be held under the handle PDF."""
+        if isinstance(source, str):
+            # pypdfium2's own error for a file it cannot find has no errno, where this one is the usual.
+            with open(source, "rb"):
+                pass
         try:
-            document = pdfium.PdfDocument(path, password=password)
+            document = pdfium.PdfDocument(source, password=password)
         except pdfium.PdfiumError as error:
             if error.err_code == raw.FPDF_ERR_FILE:
-                raise OSError(errno.EIO, str(error), path) from None
+                raise OSError(errno.EIO, str(error), source if isinstance(source, str) else None) from None
             if error.err_code in (raw.FPDF_ERR_PASSWORD, raw.FPDF_ERR_SECURITY):
                 raise Encrypted(str(error)) from None
             raise  # Damaged, as every PdfiumError a request raises
@@ -106,23 +107,26 @@ class Reader:
             raise ValueError("the document was closed in the worker, through Document.pdf")
         return document
 
-    def check(self, index: int) -> pdfium.PdfDocument:
-        """The document, once `index` is known to be one of its pages as it has them now."""
+    def page(self, index: int) -> tuple[pdfium.PdfDocument, int]:
+        """The document, and the index of one of its pages as it has them now: `index`, or counted from the end
+        if it is negative."""
         document = self.document
         pages = len(document)
-        if not 0 <= index < pages:
+        if not -pages <= index < pages:
             raise IndexError(f"page index {index} is out of range: the document has {pages} pages")
-        return document
+        return document, index % pages
 
     def page_size(self, index: int) -> tuple[float, float]:
+        document, index = self.page(index)
         # Read from the page's dictionary: its content is not parsed.
-        return self.check(index).get_page_size(index)
+        return document.get_page_size(index)
 
     def render(self, index: int, width: int, height: int, color: str, segment: str) -> None:
         """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels,
         over the white the calling process has filled them with."""
         bitmap_format, channels, color_flags = FORMATS[color]
-        with closing(self.check(index)[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
+        document, index = self.page(index)
+        with closing(document[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
             bitmap = raw.FPDFBitmap_CreateEx(width, height, bitmap_format, pixels, width * channels)
             if not bitmap:
@@ -137,7 +141,8 @@ class Reader:
                 raw.FPDFBitmap_Destroy(bitmap)
 
     def text(self, index: int, max_chars: int) -> str:
-        with closing(self.check(index)[index]) as page, closing(page.get_textpage()) as textpage:
+        document, index = self.page(index)
+        with closing(document[index]) as page, closing(page.get_textpage()) as textpage:
             count = textpage.count_chars()
             if count > max_chars:
                 raise TextTooLong(f"the page has {count} characters, over the limit of {max_chars}")

@@ -43,12 +43,12 @@ def test_errors_in_the_worker_are_raised_here(pdf: Pdfs, tmp_path: Path) -> None
     letter = tmp_path / "letter.pdf"
     letter.write_bytes(b"%PDF-1.7\nDear reader,\n")
     with pdfguard.open(pdf("report")) as document:
-        worker = document.worker_pid
+        worker = document.worker_pids
         with pytest.raises(AttributeError):
             document.pdfium.no_such_function()
         with pytest.raises(pdfguard.Damaged):
             document.pdfium.PdfDocument(letter)
-        assert document.worker_pid == worker
+        assert document.worker_pids == worker
 
 
 def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) -> None:
@@ -57,7 +57,7 @@ def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) ->
         before = pdf_[0]
         with pytest.raises(pdfguard.MemoryExceeded):
             pdf_.get_page(1)  # loading the page is what costs
-        with pytest.raises(pdfguard.Lost):
+        with pytest.raises(pdfguard.Stale):
             before.get_textpage()
         assert pdf_[2].get_textpage().get_text_bounded() == "After"
 
@@ -66,22 +66,22 @@ def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) ->
     # Any worker holds more than 1 MiB.
     with pdfguard.open(pdf("report"), limits=pdfguard.Limits(recycle_mib=1)) as document:
         page = document.pdf[0]
-        worker = document.worker_pid
-        assert document.guard.text(1) == "Page two of the report"
-        assert document.worker_pid == worker
+        worker = document.worker_pids
+        assert document.text(1) == "Page two of the report"
+        assert document.worker_pids == worker
         assert page.get_textpage().get_text_bounded() == "Page one of the report"
         del page
-        assert document.guard.text(1) == "Page two of the report"
-        assert document.worker_pid != worker
+        assert document.text(1) == "Page two of the report"
+        assert document.worker_pids != worker
 
 
 def test_pages_added_through_pypdfium2_are_the_documents(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report")) as document:
         document.pdf.new_page(100, 50)
         assert len(document) == 4
-        bitmap = document.guard.render(3)
+        bitmap = document.render(3)
         assert (bitmap.width, bitmap.height) == (100, 50)
-        assert document.guard.text(3) == ""
+        assert document.text(3) == ""
 
 
 def test_a_result_over_the_limit_fails_and_the_worker_stays(pdf: Pdfs) -> None:
@@ -95,4 +95,4 @@ def test_a_result_over_the_limit_fails_and_the_worker_stays(pdf: Pdfs) -> None:
 def test_the_result_limit_does_not_bound_a_pages_text(pdf: Pdfs) -> None:
     limits = pdfguard.Limits(max_result_mib=1, max_text_chars=2**21)
     with pdfguard.open(pdf("lengthy"), limits=limits) as document:
-        assert document.guard.text(0).count("x") == 33 * 32_000
+        assert document.text(0).count("x") == 33 * 32_000

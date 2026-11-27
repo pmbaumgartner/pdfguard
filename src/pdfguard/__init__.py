@@ -10,28 +10,29 @@ other pages stay readable.
     with pdfguard.open("report.pdf") as document:
         for index in range(len(document)):
             try:
-                text = document.guard.text(index)
-                bitmap = document.guard.render(index, long_edge=1024)
+                text = document.text(index)
+                bitmap = document.render(index, long_edge=1024)
             except pdfguard.PdfError as error:
                 ...  # this page only
 
         document.pdf  # the document as pypdfium2 has it, in the worker
 """
 
+from pdfguard._document import Bitmap, Color, Document
 from pdfguard._errors import (
     Crashed,
     Damaged,
     Encrypted,
-    Lost,
     MemoryExceeded,
     PdfError,
     ResultTooLarge,
+    Stale,
     TextTooLong,
-    Timeout,
+    TimedOut,
+    WorkerLost,
 )
-from pdfguard._guard import Bitmap, Color, Document, Guard
 from pdfguard._process import warm
-from pdfguard._session import Limits
+from pdfguard._session import Limits, Remote
 
 open = Document
 
@@ -42,14 +43,15 @@ __all__ = [
     "Damaged",
     "Document",
     "Encrypted",
-    "Guard",
     "Limits",
-    "Lost",
     "MemoryExceeded",
     "PdfError",
+    "Remote",
     "ResultTooLarge",
+    "Stale",
     "TextTooLong",
-    "Timeout",
+    "TimedOut",
+    "WorkerLost",
     "open",
     "warm",
 ]
