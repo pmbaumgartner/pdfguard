@@ -89,6 +89,23 @@ def drawing() -> bytes:
     return pdf.finish()
 
 
+def specks() -> bytes:
+    """One page of 100 points square. Drawn at 72 dpi: a black square over its
+    lower left quarter, and another of 20 pixels, from (60, 70) down to (80, 90),
+    which a form scales up from half a point; a black square of 10 pixels in its
+    top left corner, in a form of the page's size; and three things under a
+    pixel each way, all of them on their own in the page's white: a speck at
+    pixel (70, 29), a speck in that form at pixel (20, 19), and an "x" of 0.3
+    points near pixel (85, 49)."""
+    pdf = Pdf()
+    entries = b"/Type /XObject /Subtype /Form /BBox [%s]"
+    small = pdf.stream(b"0 g 0 0 0.5 0.5 re f", entries % b"0 0 1 1")
+    whole = pdf.stream(b"0 g 0 90 10 10 re f 20.3 80.3 0.4 0.4 re f", entries % b"0 0 100 100")
+    content = b"0 g 0 0 50 50 re f 70.3 70.3 0.4 0.4 re f /W Do q 40 0 0 40 60 10 cm /S Do Q BT /F1 0.3 Tf 85.2 50.2 Td (x) Tj ET"
+    pdf.page(content, HELVETICA + b" /XObject << /S %d 0 R /W %d 0 R >>" % (small, whole), box=(100, 100))
+    return pdf.finish()
+
+
 def form() -> bytes:
     """One page of 200 points square, blank but for a text field over its lower
     left quarter and a square annotation over its upper right quarter, both of
@@ -139,15 +156,16 @@ def bomb() -> bytes:
 
 
 def gallery() -> bytes:
-    """Two pages. The first places 200 separate images of 16 megapixels each,
-    seconds of decoding that needs little memory at any moment. The second is
-    ordinary text."""
+    """Two pages. The first draws a black band across the top 50 points of its
+    612 by 792, at once, then places 200 separate images of 16 megapixels each
+    below it, seconds of decoding that needs little memory at any moment. The
+    second is ordinary text."""
     pdf = Pdf()
     samples = zlib.compress(bytes(4000 * 4000))
     entries = b"/Type /XObject /Subtype /Image /Width 4000 /Height 4000 /ColorSpace /DeviceGray /BitsPerComponent 8"
     images = [pdf.stream(samples, entries + b" /Filter /FlateDecode") for _ in range(200)]
     names = b" ".join(b"/I%d %d 0 R" % (i, number) for i, number in enumerate(images))
     draws = b"".join(b"q 28 0 0 28 %d %d cm /I%d Do Q " % (20 + i % 20 * 28, 30 + i // 20 * 30, i) for i in range(200))
-    pdf.page(draws, b"/XObject << %s >>" % names)
+    pdf.page(b"0 g 0 742 612 50 re f " + draws, b"/XObject << %s >>" % names)
     text_page(pdf, "After")
     return pdf.finish()

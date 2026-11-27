@@ -7,8 +7,8 @@ limit. A page that hangs, runs out of memory or crashes PDFium raises an excepti
 process with it, and the rest of the document stays readable.
 
 pdfguard's own two methods, for page text and page bitmaps, are in `document.guard`, and the
-rest of pypdfium2 is in `document.pdf`, as it is, running in the worker. `document.text` and `document.render`
-are the same two methods. It runs on macOS, Linux and Windows and needs Python 3.13 or later.
+rest of pypdfium2 is in `document.pdf`, as it is, running in the worker. It runs on macOS, Linux and Windows
+and needs Python 3.13 or later.
 
 ```python
 import pdfguard
@@ -19,7 +19,7 @@ with pdfguard.open("report.pdf") as document:
     for index in range(len(document)):
         try:
             text = document.guard.text(index)
-            bitmap = document.guard.render(index, max_edge=1024)  # or dpi=150; color="rgb"
+            bitmap = document.guard.render(index, long_edge=1024)  # or dpi=150; color="rgb"
         except pdfguard.PdfError as error:
             ...  # this page only: the next one reads as usual
 
@@ -39,6 +39,36 @@ pixels are red first, where pypdfium2's are blue first unless you pass `rev_byte
 image = bitmap.to_pil()  # needs Pillow
 array = bitmap.to_numpy()  # height x width, x 3 for "rgb"; needs numpy
 ```
+
+## Pages too costly to draw
+
+A page that passes a limit only while it is drawn can still give a picture, in two ways:
+
+- `render(index, ..., draft=True)` leaves out every object of the page's content that would cover less than
+  one pixel each way in the bitmap asked for, and draws the rest as usual, annotations and form fields
+  included. A drawing of tens of thousands of tiny paths, such as a floor plan, can then draw in a second
+  where in full it never finishes. Most pages come out the same: of 210 everyday pages, 186 drafts were the
+  full drawing pixel for pixel, and the worst differed in 217 pixels. The page is left as it was for every
+  later call.
+- When `render` ends because its worker was stopped or died (`Timeout`, `MemoryExceeded`, `Crashed`), the
+  error's `partial` is what PDFium had drawn by then, on white, as a `Bitmap` as large as the one that
+  would have come back. It is `None` when nothing had been drawn, as for a page stopped inside the decoding
+  of one large image, and from every other failure.
+
+pdfguard does not fall back on these by itself: the default is PDFium's exact picture, and each attempt is a
+call of its own, under the limits. To try them in turn:
+
+```python
+try:
+    bitmap = document.guard.render(index, long_edge=1024)
+except pdfguard.PdfError as first:
+    try:
+        bitmap = document.guard.render(index, long_edge=256, draft=True)
+    except pdfguard.PdfError as second:
+        bitmap = second.partial or first.partial  # None when nothing reached the bitmap
+```
+
+A page's text needs neither: it reads even where drawing fails.
 
 ## The rest of pypdfium2
 
@@ -105,7 +135,8 @@ resident and swapped memory on Linux, the commit charge on Windows.
 ## Errors
 
 All are subclasses of `PdfError`. From `document.guard.text` and `document.guard.render` they carry the index
-of the page as `page`; from anything else `page` is `None`.
+of the page as `page`; from anything else `page` is `None`. From a `document.guard.render` whose worker was
+stopped or died they carry what had been drawn as `partial`, a `Bitmap`; otherwise `partial` is `None`.
 
 - `Timeout`, `MemoryExceeded`: a limit was passed.
 - `Crashed`: the worker died, which is what a crash in PDFium looks like from here.
@@ -128,9 +159,11 @@ On an 8 GB Apple M1:
   time spent; for long ones it disappears.
 - A call adds about 0.06 ms, on either API. A page's text is one call through `document.guard.text`
   and three through pypdfium2's API.
-- `document.guard.render` draws into shared memory, so a bitmap's size adds only the copy into `bytes`. A
-  23 MB bitmap of a simple page takes 6 ms that way and 63 ms as `page.render(scale=4).to_pil()`, which
-  copies the image through a pipe. One of 1024 pixels in gray takes 0.4 ms and 1.7 ms.
+- `document.guard.render` draws into shared memory, so a bitmap's size adds only a fill with white before
+  drawing and the copy into `bytes` after. A 23 MB bitmap of a simple page takes 6 ms that way and 63 ms as
+  `page.render(scale=4).to_pil()`, which copies the image through a pipe. One of 1024 pixels in gray takes
+  0.4 ms and 1.7 ms.
+- A draft first walks the page's objects: under a millisecond for most pages, about a second for 240,000.
 - A `Document` waits for its worker without holding the interpreter lock, so documents read in parallel from
   a thread pool, one worker each.
 
@@ -139,8 +172,8 @@ On an 8 GB Apple M1:
 - A sandbox. The worker has the calling process's privileges, and the calling process trusts what the worker
   sends back. pdfguard keeps a costly or crashing file from taking your process with it, and does nothing
   against a file made to exploit PDFium.
-- A way to read a page that is too expensive. That page is lost; pdfguard does not draw part of it or a
-  cheaper version of it.
+- A way to read a page whose content passes the limits just to load. That page is lost, text and picture
+  both. A page that is only too expensive to draw has `draft=True` and the error's `partial`.
 - Usable across `os.fork()`. A document raises `RuntimeError` in a process forked after it was opened,
   and closing it there leaves the parent's worker alone: open the file again in the child.
 

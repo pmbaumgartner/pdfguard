@@ -1,7 +1,7 @@
 """Read every page of every PDF under the given files and directories through
 pdfguard, and report what happened.
 
-    uv run scripts/soak.py DIRECTORY_OR_PDF... [--jobs 1] [--max-edge 512] [--timeout-s 10] [--memory-mib 1024]
+    uv run scripts/soak.py DIRECTORY_OR_PDF... [--jobs 1] [--long-edge 512] [--timeout-s 10] [--memory-mib 1024]
 
 For each document: its outline, through pypdfium2's own API, then each page's
 bitmap and text, through pdfguard's. A document is given up after 20 pages in
@@ -58,7 +58,7 @@ def pdfs(inputs: list[Path]) -> Iterator[Path]:
             yield item
 
 
-def read(path: Path, limits: pdfguard.Limits, max_edge: int) -> Outcome:
+def read(path: Path, limits: pdfguard.Limits, long_edge: int) -> Outcome:
     outcome = Outcome()
     try:
         document = pdfguard.open(path, limits=limits)
@@ -79,8 +79,8 @@ def read(path: Path, limits: pdfguard.Limits, max_edge: int) -> Outcome:
                 break
             began = time.perf_counter()
             try:
-                document.render(index, max_edge=max_edge)
-                document.text(index)
+                document.guard.render(index, long_edge=long_edge)
+                document.guard.text(index)
             except pdfguard.PdfError as error:
                 failed_in_a_row += 1
                 outcome.pages[type(error).__name__] += 1
@@ -96,7 +96,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("inputs", nargs="+", type=Path, metavar="DIRECTORY_OR_PDF")
     parser.add_argument("--jobs", type=int, default=1, help="Documents read at a time [1]")
-    parser.add_argument("--max-edge", type=int, default=512, help="Longer edge of each bitmap in pixels [512]")
+    parser.add_argument("--long-edge", type=int, default=512, help="Longer edge of each bitmap in pixels [512]")
     parser.add_argument("--timeout-s", type=float, default=pdfguard.Limits.timeout_s)
     parser.add_argument("--memory-mib", type=int, default=pdfguard.Limits.memory_mib)
     args = parser.parse_args()
@@ -110,7 +110,7 @@ def main() -> None:
     slowest: list[tuple[float, str, int]] = []
     began = time.perf_counter()
     with ThreadPoolExecutor(args.jobs) as pool:
-        for outcome in pool.map(lambda path: read(path, limits, args.max_edge), pdfs(args.inputs)):
+        for outcome in pool.map(lambda path: read(path, limits, args.long_edge), pdfs(args.inputs)):
             documents[outcome.document] += 1
             pages += outcome.pages
             failures += outcome.failures

@@ -3,6 +3,7 @@
 Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
 """
 
+import ctypes
 import errno
 import io
 import math
@@ -33,6 +34,7 @@ type Color = Literal["gray", "rgb"]
 
 MIB = 2**20
 CHANNELS = {"gray": 1, "rgb": 3}
+WHITE = 0xFF  # every byte of a white pixel, in either color: there is no alpha
 MODES = {"gray": "L", "rgb": "RGB"}  # Pillow's, by color
 POLL_S = 0.02  # between looks at a busy worker's memory and deadline
 
@@ -51,9 +53,9 @@ class Limits:
     replaced, so a long document doesn't creep up to the limit. One whose
     objects the caller still holds is left alone.
 
-    `max_pixels` bounds a bitmap from `Document.render`: a render that asks for
+    `max_pixels` bounds a bitmap from `Guard.render`: a render that asks for
     more gets a smaller bitmap of the same shape. `max_text_chars` bounds the
-    text of a page from `Document.text`: a page with more fails.
+    text of a page from `Guard.text`: a page with more fails.
     `max_result_mib` bounds what one call on pypdfium2's own API may copy back
     from the worker: a call that gives more fails.
     """
@@ -76,11 +78,16 @@ class Limits:
 class PdfError(Exception):
     """A document or page that could not be read. `page` is the page's index,
     or None when the failure is the document's, or came of a call on
-    pypdfium2's own API."""
+    pypdfium2's own API.
+
+    `partial` is what a `render` had drawn of the page when its worker was
+    stopped or died, on white, as large as the bitmap would have been. It is
+    None when nothing had been drawn, and from every other failure."""
 
     def __init__(self, detail: str, page: int | None = None) -> None:
         super().__init__(detail)
         self.page = page
+        self.partial: Bitmap | None = None
 
 
 class Timeout(PdfError):
@@ -368,8 +375,9 @@ class _Reply(pickle.Unpickler):
 
 
 class Guard:
-    """pdfguard's own reading of a document, `Document.guard`: the same
-    `text` and `render` as the document's."""
+    """pdfguard's own reading of a document, `Document.guard`. `text` and
+    `render` take a page's index, and work whatever became of the worker
+    before."""
 
     __slots__ = ("_document",)
 
@@ -377,23 +385,76 @@ class Guard:
         self._document = document
 
     def text(self, index: int) -> str:
-        """The page's text, as `Document.text` gives it."""
-        return self._document.text(index)
+        """The page's text, in the order PDFium reads it."""
+        document = self._document
+        index = operator.index(index)
+        with document._lock:
+            deadline = document._deadline()
+            worker = document._worker(deadline)
+            return document._read(worker, index, deadline, "text", index, document._limits.max_text_chars)
 
     def render(
-        self, index: int, *, dpi: float | None = None, max_edge: int | None = None, color: Color = "gray"
+        self,
+        index: int,
+        *,
+        dpi: float | None = None,
+        long_edge: int | None = None,
+        color: Color = "gray",
+        draft: bool = False,
     ) -> Bitmap:
-        """The page as a bitmap, as `Document.render` draws it."""
-        return self._document.render(index, dpi=dpi, max_edge=max_edge, color=color)
+        """The page as a bitmap, at `dpi` pixels per inch or with its longer edge
+        `long_edge` pixels; 72 dpi if neither is given. A bitmap that would pass
+        `Limits.max_pixels` comes back smaller, in the same shape.
+
+        A `draft` leaves out every object of the page's content that would
+        cover less than one pixel each way in this bitmap, and draws the rest as
+        usual, annotations and form fields included: a page of countless tiny
+        marks can then be drawn within the limits. It leaves the page as it was
+        for every later call.
+
+        A render whose worker is stopped or dies (`Timeout`, `MemoryExceeded`,
+        `Crashed`) gives what had been drawn by then as the error's `partial`."""
+        if dpi is not None and long_edge is not None:
+            raise ValueError("give dpi or long_edge, not both")
+        if dpi is not None and not dpi > 0:
+            raise ValueError("dpi must be positive")
+        if long_edge is not None and long_edge < 1:
+            raise ValueError("long_edge must be at least 1")
+        if color not in CHANNELS:
+            raise ValueError(f"color must be one of {sorted(CHANNELS)}")
+        document = self._document
+        index = operator.index(index)
+        with document._lock:
+            deadline = document._deadline()
+            # One worker for both steps: the page is not opened again between them.
+            worker = document._worker(deadline)
+            points = document._read(worker, index, deadline, "page_size", index)
+            if not all(math.isfinite(edge) and edge > 0 for edge in points):
+                raise Damaged(f"the page's size is {points[0]} x {points[1]} points", index)
+            scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(points)
+            width, height = _pixels(points, scale, document._limits.max_pixels)
+            size = width * height * CHANNELS[color]
+            segment = document._segment(size)
+            pixels = segment.buf
+            assert pixels is not None  # None only once the segment is closed
+            # The segment holds the last bitmap, and the worker may be stopped before it fills it.
+            _whiten(pixels, size)
+            try:
+                document._read(worker, index, deadline, "render", index, width, height, color, segment.name, draft)
+            except (Timeout, MemoryExceeded, Crashed) as error:
+                # The worker is gone, and what it drew stays.
+                drawn = bytes(pixels[:size])
+                error.partial = None if drawn.count(WHITE) == size else Bitmap(width, height, color, drawn)
+                raise
+            return Bitmap(width, height, color, bytes(pixels[:size]))
 
 
 class Document:
     """An open PDF, read through a worker process of its own.
 
-    `guard` holds pdfguard's own `text` and `render`, which are also the
-    document's: they take a page's index, and work whatever became of the
-    worker before. `pdf` is the document as pypdfium2 has it, for everything
-    else.
+    `guard` holds pdfguard's own `text` and `render`: they take a page's
+    index, and work whatever became of the worker before. `pdf` is the
+    document as pypdfium2 has it, for everything else.
 
     Every call that reaches the worker raises a `PdfError` when the document
     or page cannot be read within the limits; the document stays usable, and
@@ -470,44 +531,6 @@ class Document:
     def pdfium(self) -> Any:
         """The `pypdfium2` module in the worker, for its raw API and its other classes."""
         return Remote(_Held(self, PDFIUM, None, "builtins.module"))
-
-    def text(self, index: int) -> str:
-        """The page's text, in the order PDFium reads it."""
-        index = operator.index(index)
-        with self._lock:
-            deadline = self._deadline()
-            return self._read(self._worker(deadline), index, deadline, "text", index, self._limits.max_text_chars)
-
-    def render(
-        self, index: int, *, dpi: float | None = None, max_edge: int | None = None, color: Color = "gray"
-    ) -> Bitmap:
-        """The page as a bitmap, at `dpi` pixels per inch or with its longer edge
-        `max_edge` pixels; 72 dpi if neither is given. A bitmap that would pass
-        `Limits.max_pixels` comes back smaller, in the same shape."""
-        if dpi is not None and max_edge is not None:
-            raise ValueError("give dpi or max_edge, not both")
-        if dpi is not None and not dpi > 0:
-            raise ValueError("dpi must be positive")
-        if max_edge is not None and max_edge < 1:
-            raise ValueError("max_edge must be at least 1")
-        if color not in CHANNELS:
-            raise ValueError(f"color must be one of {sorted(CHANNELS)}")
-        index = operator.index(index)
-        with self._lock:
-            deadline = self._deadline()
-            # One worker for both steps: the page is not opened again between them.
-            worker = self._worker(deadline)
-            points = self._read(worker, index, deadline, "page_size", index)
-            if not all(math.isfinite(edge) and edge > 0 for edge in points):
-                raise Damaged(f"the page's size is {points[0]} x {points[1]} points", index)
-            scale = (72.0 if dpi is None else dpi) / 72 if max_edge is None else max_edge / max(points)
-            width, height = _pixels(points, scale, self._limits.max_pixels)
-            size = width * height * CHANNELS[color]
-            segment = self._segment(size)
-            self._read(worker, index, deadline, "render", index, width, height, color, segment.name)
-            pixels = segment.buf
-            assert pixels is not None  # None only once the segment is closed
-            return Bitmap(width, height, color, bytes(pixels[:size]))
 
     def _deadline(self) -> float:
         return time.monotonic() + self._limits.timeout_s
@@ -642,6 +665,11 @@ def _python() -> tuple[str, dict[str, str] | None]:
     if sys.platform == "win32" and os.path.normcase(base) != os.path.normcase(sys.executable):
         return base, {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
     return sys.executable, None
+
+
+def _whiten(pixels: memoryview, size: int) -> None:
+    """Make the first `size` bytes of `pixels` white."""
+    ctypes.memset((ctypes.c_ubyte * size).from_buffer(pixels), WHITE, size)
 
 
 def _pixels(points: tuple[float, float], scale: float, max_pixels: int) -> tuple[int, int]:

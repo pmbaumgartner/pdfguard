@@ -10,7 +10,7 @@ and a memory limit. A document or page that cannot be read within them raises a
         for index in range(len(document)):
             try:
                 text = document.guard.text(index)
-                bitmap = document.guard.render(index, max_edge=1024)
+                bitmap = document.guard.render(index, long_edge=1024)
             except pdfguard.PdfError as error:
                 ...  # this page only
 

@@ -84,7 +84,7 @@ def shared_pixels(segment: str, size: int) -> Generator[int]:
 
 
 class Reader:
-    """pdfguard's own reading of the document: what `Document.render` and `Document.text` ask for."""
+    """pdfguard's own reading of the document: what `Guard.render` and `Guard.text` ask for."""
 
     def __init__(self, objects: dict[int, Any]) -> None:
         self.objects = objects
@@ -124,10 +124,14 @@ class Reader:
         # Read from the page's dictionary: its content is not parsed.
         return self.check(index).get_page_size(index)
 
-    def render(self, index: int, width: int, height: int, color: str, segment: str) -> None:
-        """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels."""
+    def render(self, index: int, width: int, height: int, color: str, segment: str, draft: bool) -> None:
+        """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels.
+        A draft leaves out every object of the page that would cover less than a pixel each way."""
         bitmap_format, channels, color_flags = FORMATS[color]
+        # The page is loaded for this call alone, so what a draft leaves out is left out of nothing else.
         with closing(self.check(index)[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
+            if draft:
+                leave_out_specks(page, width, height)
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
             bitmap = raw.FPDFBitmap_CreateEx(width, height, bitmap_format, pixels, width * channels)
             if not bitmap:
@@ -148,6 +152,34 @@ class Reader:
             if count > max_chars:
                 raise Failure("text_too_long", f"the page has {count} characters, over the limit of {max_chars}")
             return textpage.get_text_range() if count > 0 else ""
+
+
+def leave_out_specks(page: pdfium.PdfPage, width: int, height: int) -> None:
+    """Mark inactive every object of the loaded page, forms and what is inside them included, that would cover
+    less than one pixel each way in a bitmap of `width` x `height`. PDFium draws the page as if they were not
+    there. The marks belong to this loaded page and go when it is closed: other pages, the document and a page
+    loaded again are untouched. Each object carries its own clip and graphics state, so leaving one out changes
+    nothing of how another is drawn."""
+    page_width, page_height = page.get_size()
+    limit = 1 / max(width / page_width, height / page_height)  # one pixel, in points
+    box = [ctypes.c_float() for _ in range(4)]
+    matrix = raw.FS_MATRIX()
+    # Each holder of objects, None for the page itself, with the linear part of the matrix that takes its space
+    # to the page's: a form's objects are measured in the form's space.
+    holders: list[tuple[Any, tuple[float, float, float, float]]] = [(None, (1.0, 0.0, 0.0, 1.0))]
+    while holders:
+        form, (a, b, c, d) = holders.pop()
+        count = raw.FPDFPage_CountObjects(page) if form is None else raw.FPDFFormObj_CountObjects(form)
+        for i in range(count):
+            obj = raw.FPDFPage_GetObject(page, i) if form is None else raw.FPDFFormObj_GetObject(form, i)
+            if not raw.FPDFPageObj_GetBounds(obj, *box):
+                continue
+            wide, high = box[2].value - box[0].value, box[3].value - box[1].value
+            if abs(a) * wide + abs(c) * high < limit and abs(b) * wide + abs(d) * high < limit:
+                raw.FPDFPageObj_SetIsActive(obj, False)
+            elif raw.FPDFPageObj_GetType(obj) == raw.FPDF_PAGEOBJ_FORM and raw.FPDFPageObj_GetMatrix(obj, matrix):
+                e, f, g, h = matrix.a, matrix.b, matrix.c, matrix.d
+                holders.append((obj, (e * a + f * c, e * b + f * d, g * a + h * c, g * b + h * d)))
 
 
 def stays(obj: object) -> bool:
