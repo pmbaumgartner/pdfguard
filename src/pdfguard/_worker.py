@@ -20,6 +20,7 @@ a crash.
 """
 
 import ctypes
+import errno
 import io
 import itertools
 import logging
@@ -38,6 +39,7 @@ from typing import Any
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
+from pdfguard._errors import Damaged, Encrypted, ResultTooLarge, TextTooLong
 from pdfguard._wire import FIRST, PDF, PDFIUM, READER, Channel
 
 # Annotations are drawn, as viewers show them. The limited image cache drops
@@ -55,14 +57,6 @@ PDFIUM_PACKAGES = {"pypdfium2", "pypdfium2_raw"}
 # process's memory.
 HELD = PDFIUM_PACKAGES | {"ctypes", "_ctypes"}
 NOTHING = object()
-
-
-class Failure(Exception):
-    """A document or page that cannot be read, as opposed to a request that was wrong or a worker that broke."""
-
-    def __init__(self, kind: str, detail: str, **more: Any) -> None:
-        super().__init__(detail)
-        self.reply = ("fail", kind, detail, more)
 
 
 @contextmanager
@@ -87,22 +81,20 @@ class Reader:
 
     def __init__(self, objects: dict[int, Any]) -> None:
         self.objects = objects
-        self.result_limit = 0  # the most bytes a reply to a call on pypdfium2's API may be
 
-    def open(self, path: str, password: str | None, result_limit: int) -> None:
-        """Open the document, to be held under the handle PDF, for a calling process that takes
-        replies of up to `result_limit` bytes from pypdfium2's API."""
-        self.result_limit = result_limit
+    def open(self, path: str, password: str | None) -> None:
+        """Open the document, to be held under the handle PDF."""
+        # pypdfium2's own error for a file it cannot find has no errno, where this one is the usual.
+        with open(path, "rb"):
+            pass
         try:
             document = pdfium.PdfDocument(path, password=password)
-        except OSError as error:
-            raise Failure("unreadable", error.strerror or str(error), errno=error.errno) from None
         except pdfium.PdfiumError as error:
-            code = getattr(error, "err_code", None)
-            if code == raw.FPDF_ERR_FILE:
-                raise Failure("unreadable", str(error), errno=None) from None
-            locked = code in (raw.FPDF_ERR_PASSWORD, raw.FPDF_ERR_SECURITY)
-            raise Failure("encrypted" if locked else "damaged", str(error)) from None
+            if error.err_code == raw.FPDF_ERR_FILE:
+                raise OSError(errno.EIO, str(error), path) from None
+            if error.err_code in (raw.FPDF_ERR_PASSWORD, raw.FPDF_ERR_SECURITY):
+                raise Encrypted(str(error)) from None
+            raise  # Damaged, as every PdfiumError a request raises
         # Form fields are drawn through a form environment, which has to exist before any page is counted or loaded.
         document.init_forms()
         self.objects[PDF] = document
@@ -134,7 +126,7 @@ class Reader:
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
             bitmap = raw.FPDFBitmap_CreateEx(width, height, bitmap_format, pixels, width * channels)
             if not bitmap:
-                raise Failure("damaged", f"PDFium made no {width}x{height} bitmap")
+                raise Damaged(f"PDFium made no {width}x{height} bitmap")
             try:
                 flags = RENDER_FLAGS | color_flags
                 raw.FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, flags)
@@ -148,7 +140,7 @@ class Reader:
         with closing(self.check(index)[index]) as page, closing(page.get_textpage()) as textpage:
             count = textpage.count_chars()
             if count > max_chars:
-                raise Failure("text_too_long", f"the page has {count} characters, over the limit of {max_chars}")
+                raise TextTooLong(f"the page has {count} characters, over the limit of {max_chars}")
             return textpage.get_text_range() if count > 0 else ""
 
 
@@ -166,11 +158,6 @@ def call(target: Any, name: str | None, arguments: tuple[Any, ...], keywords: di
     return (target if name is None else getattr(target, name))(*arguments, **keywords)
 
 
-def do(name: str, arguments: tuple[Any, ...]) -> Any:
-    """What Python's own syntax does with an object: `len(a)`, `a[b]`, `for b in a`."""
-    return DOINGS[name](*arguments)
-
-
 def iterate(target: Iterable[Any]) -> Iterator[Any]:
     """An iterator over `target` that stays here: a generator, where iter() can give one that would be copied."""
     return (item for item in target)
@@ -183,7 +170,13 @@ def methods(target: object) -> frozenset[str]:
     return frozenset(name for name in dir(kind) if callable(getattr(kind, name, None)))
 
 
-DOINGS: dict[str, Callable[..., Any]] = {
+# What a request can do with an object: what the calling process asks of a stand-in for it, an attribute read
+# or set, a call, or what Python's own syntax does with it (`len(a)`, `a[b]`, `for b in a`).
+OPERATIONS: dict[str, Callable[..., Any]] = {
+    "get": getattr,
+    "set": setattr,
+    "call": call,
+    "methods": methods,
     "bool": bool,
     "len": len,
     "iter": iterate,
@@ -192,7 +185,6 @@ DOINGS: dict[str, Callable[..., Any]] = {
     "setitem": operator.setitem,
     "delitem": operator.delitem,
 }
-OPERATIONS: dict[str, Callable[..., Any]] = {"get": getattr, "set": setattr, "call": call, "do": do, "methods": methods}
 
 
 class Request(pickle.Unpickler):
@@ -235,8 +227,10 @@ class Server:
 
     def answer(self, request: bytes) -> bytes:
         stream = io.BytesIO(request)
-        # The handles the calling process has dropped come first and apart, to be read even if the rest cannot be.
-        for handle in pickle.load(stream):
+        # The header comes first and apart, to be read even if the rest cannot be: the most bytes a reply to a call
+        # on pypdfium2's API may be, and the handles the calling process has dropped.
+        limit, dropped = pickle.load(stream)
+        for handle in dropped:
             self.objects.pop(handle, None)
         held: list[int] = []
         ours = False  # a call on pdfguard's own reader, whose replies have limits of their own
@@ -244,17 +238,13 @@ class Server:
             op, *arguments = Request(stream, self.objects).load()
             ours = op == "call" and arguments[0] is self.reader
             reply, held = self.gives(OPERATIONS[op](*arguments))
-        except Failure as failure:
-            reply = pickle.dumps(failure.reply)
         except pdfium.PdfiumError as error:
-            reply = pickle.dumps(("fail", "damaged", str(error), {}))
+            reply = raises(Damaged(str(error)))
         except Exception as error:
             reply = raises(error)
-        limit = self.reader.result_limit
         if not ours and len(reply) > limit:
             self.release(held)
-            detail = f"the result is {len(reply)} bytes when copied, over the limit of {limit}"
-            return pickle.dumps(("fail", "too_large", detail, {}))
+            return raises(ResultTooLarge(f"the result is {len(reply)} bytes when copied, over the limit of {limit}"))
         return reply
 
     def gives(self, result: Any) -> tuple[bytes, list[int]]:

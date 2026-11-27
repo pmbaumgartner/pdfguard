@@ -16,19 +16,11 @@ import time
 from collections import deque
 from contextlib import suppress
 
+from pdfguard._errors import Crashed, MemoryExceeded, Timeout
 from pdfguard._footprint import footprint
 from pdfguard._wire import Channel
 
 POLL_S = 0.02  # between looks at a busy worker's memory and deadline
-
-
-class Stopped(Exception):
-    """The worker is gone: killed for a limit ("timeout", "memory"), or dead by itself ("crash")."""
-
-    def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.detail = detail
 
 
 class WorkerProcess:
@@ -65,8 +57,9 @@ class WorkerProcess:
     def request(self, message: bytes, deadline: float, memory_bytes: int, reply_limit_bytes: int) -> bytes:
         """The worker's reply to `message`, of at most `reply_limit_bytes`. A
         worker that runs past `deadline` or holds more than `memory_bytes` is
-        killed; then, or if it dies or its reply is longer, raises `Stopped`.
-        No worker outlives an exception from here."""
+        killed, and raises `Timeout` or `MemoryExceeded`; one that dies, or
+        whose reply is longer, raises `Crashed`. No worker outlives an
+        exception from here."""
         try:
             try:
                 self.channel.send_bytes(message)
@@ -75,9 +68,9 @@ class WorkerProcess:
                     ready = self.channel.poll(POLL_S)
                     self.footprint = footprint(self.process.pid)
                     if self.footprint > memory_bytes:
-                        raise Stopped("memory")
+                        raise MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
                     if time.monotonic() > deadline:
-                        raise Stopped("timeout")
+                        raise Timeout("no answer within the time limit")
                     if ready:
                         break
                 reply = self.channel.recv_bytes(reply_limit_bytes)
@@ -86,10 +79,10 @@ class WorkerProcess:
                 try:
                     status = self.process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    raise Stopped("crash", "sent a reply that could not be read") from None
+                    raise Crashed("the worker sent a reply that could not be read") from None
                 if status < 0:
-                    raise Stopped("crash", f"was killed by {signal.Signals(-status).name}") from None
-                raise Stopped("crash", f"exited with status {status}") from None
+                    raise Crashed(f"the worker was killed by {signal.Signals(-status).name}") from None
+                raise Crashed(f"the worker exited with status {status}") from None
         except BaseException:
             self.kill()
             raise

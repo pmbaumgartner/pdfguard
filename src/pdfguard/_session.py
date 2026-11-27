@@ -1,0 +1,368 @@
+"""A document read through one worker after another: its limits, the session that holds the worker and the
+objects the caller holds from it, and the stand-ins for those objects.
+
+Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
+"""
+
+import io
+import os
+import pickle
+import threading
+import time
+import weakref
+from collections import deque
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from multiprocessing.shared_memory import SharedMemory
+from typing import Any, NamedTuple
+
+from pdfguard._errors import Lost, PdfError
+from pdfguard._process import WorkerProcess, started
+from pdfguard._wire import READER
+
+MIB = 2**20
+LOST = "the object was in a worker that is gone; get it again from the document"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Limits:
+    """What reading one document may cost.
+
+    `timeout_s` is the longest any one call may take, and `memory_mib` the most
+    its worker process may hold; a call that passes either fails, and the
+    worker is replaced. Memory is sampled, so a worker can pass the limit by
+    what it allocates between two samples before it is stopped.
+
+    A worker keeps some memory from every page it has read. Between calls, one
+    holding more than `recycle_mib` (half of `memory_mib` unless given) is
+    replaced, so a long document doesn't creep up to the limit. One whose
+    objects the caller still holds is left alone.
+
+    `max_pixels` bounds a bitmap from `Guard.render`: a render that asks for
+    more gets a smaller bitmap of the same shape. `max_text_chars` bounds the
+    text of a page from `Guard.text`: a page with more fails.
+    `max_result_mib` bounds what one call on pypdfium2's own API may copy back
+    from the worker: a call that gives more fails.
+    """
+
+    timeout_s: float = 10.0
+    memory_mib: int = 1024
+    recycle_mib: int | None = None
+    max_pixels: int = 16_000_000
+    max_text_chars: int = 1_000_000
+    max_result_mib: int = 64
+
+    def __post_init__(self) -> None:
+        for name in ("timeout_s", "memory_mib", "max_pixels", "max_text_chars", "max_result_mib"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be positive")
+        if self.recycle_mib is not None and not self.recycle_mib > 0:
+            raise ValueError("recycle_mib must be positive")
+
+
+class _Resources:
+    """What a session holds outside this process's own memory, so it can be
+    released when the session is collected without having been closed."""
+
+    def __init__(self) -> None:
+        self.worker: WorkerProcess | None = None
+        self.segment: SharedMemory | None = None  # where the worker draws bitmaps
+        self.closed = False
+        self.pid = os.getpid()  # the process they belong to: a forked one has only copies of them
+
+    def close(self) -> None:
+        self.closed = True
+        if os.getpid() != self.pid:
+            return  # the worker and the segment are the parent's, which goes on using them
+        if self.worker is not None:
+            self.worker.kill()
+            self.worker = None
+        if self.segment is not None:
+            self.segment.close()
+            self.segment.unlink()
+            self.segment = None
+
+
+class _Held(NamedTuple):
+    """Where the object behind a `Remote` is."""
+
+    session: "Session"
+    handle: int  # the worker's name for the object
+    worker: int | None  # which of the session's workers holds it; None for one that every worker holds
+    kind: str  # the name of its type
+
+
+class Remote:
+    """An object in a document's worker: the pypdfium2 module, the document as
+    pypdfium2 has it, or anything a call on those gave back that could not be
+    copied here.
+
+    Reading an attribute, setting one, calling, indexing and iterating all
+    happen in the worker, each as one call within the document's limits.
+    """
+
+    __slots__ = ("__weakref__", "_pdfguard")
+    _pdfguard: _Held
+
+    def __init__(self, held: _Held) -> None:
+        object.__setattr__(self, "_pdfguard", held)
+
+    def __repr__(self) -> str:
+        return f"<{self._pdfguard.kind} in a pdfguard worker>"
+
+    def __getattr__(self, name: str) -> Any:
+        # Python looks special methods up on the type, never here: the ones passed on are those defined below.
+        if name == "_pdfguard" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
+        if name in self._pdfguard.session.methods(self):
+            return lambda *arguments, **keywords: _ask(self, "call", name, arguments, keywords)
+        return _ask(self, "get", name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        _ask(self, "set", name, value)
+
+    def __call__(self, *arguments: Any, **keywords: Any) -> Any:
+        return _ask(self, "call", None, arguments, keywords)
+
+    def __enter__(self) -> Any:
+        return _ask(self, "call", "__enter__", (), {})
+
+    def __exit__(self, *exception: object) -> Any:
+        # An exception and its traceback cannot be copied to the worker: it learns only that the block ended.
+        return _ask(self, "call", "__exit__", (None, None, None), {})
+
+    def __bool__(self) -> bool:
+        return _ask(self, "bool")
+
+    def __len__(self) -> int:
+        return _ask(self, "len")
+
+    def __iter__(self) -> Any:
+        return _ask(self, "iter")
+
+    def __next__(self) -> Any:
+        return _ask(self, "next")
+
+    def __getitem__(self, key: Any) -> Any:
+        return _ask(self, "getitem", key)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        _ask(self, "setitem", key, value)
+
+    def __delitem__(self, key: Any) -> None:
+        _ask(self, "delitem", key)
+
+
+def _ask(remote: Remote, op: str, *arguments: Any) -> Any:
+    """What the worker answers to the operation `op` on the object behind `remote`."""
+    return remote._pdfguard.session.ask(op, remote, *arguments)
+
+
+# By the name of a type in the worker, the names of its methods. Every worker runs the same pypdfium2.
+_METHODS: dict[str, frozenset[str]] = {}
+
+
+class _Request(pickle.Pickler):
+    """Pickles a request: a `Remote` goes in as the worker's handle to its object."""
+
+    def __init__(self, file: io.BytesIO, session: "Session") -> None:
+        super().__init__(file, protocol=5)
+        self.session = session
+        self.bound = False  # whether it names an object that only the present worker holds
+
+    def persistent_id(self, obj: object) -> int | None:
+        if type(obj) is not Remote:
+            return None
+        held = obj._pdfguard
+        if held.session is not self.session:
+            raise ValueError("the object belongs to another document")
+        if held.worker is not None:
+            if held.worker != self.session.generation:
+                raise Lost(LOST)
+            self.bound = True
+        return held.handle
+
+
+class _Reply(pickle.Unpickler):
+    """Unpickles a reply: a handle comes out as a `Remote` for the object the worker holds under it."""
+
+    def __init__(self, file: io.BytesIO, session: "Session") -> None:
+        super().__init__(file)
+        self.session = session
+
+    def persistent_load(self, pid: tuple[int, str]) -> Remote:
+        return self.session.holds(*pid)
+
+
+class Session:
+    """A document read through one worker at a time, which is replaced when it is lost: the worker, the objects
+    the caller holds from it, and the calls on it, which take turns. A `Document` has one for each of its
+    workers."""
+
+    def __init__(self, path: str, password: str | None, limits: Limits) -> None:
+        self.path = path
+        self.password = password
+        self.limits = limits
+        recycle = limits.recycle_mib
+        self._recycle = (limits.memory_mib // 2 if recycle is None else recycle) * MIB
+        self._result_limit = limits.max_result_mib * MIB
+        # The most bytes a worker sends, unless it is broken. A page's text is bounded by its own limit, at most
+        # 4 bytes a character, not by the result limit.
+        self._reply_limit = max(self._result_limit, 4 * limits.max_text_chars) + MIB
+        self._lock = threading.Lock()
+        self._resources = _Resources()
+        self._finalizer = weakref.finalize(self, self._resources.close)
+        self.generation = 0  # which worker is the present one: it changes whenever a worker is given up
+        self._live = 0  # objects of the present worker that the caller still holds
+        self._dropped: deque[tuple[int, int]] = deque()  # (worker, handle) of each Remote collected since the last call
+        self._released: list[int] = []  # handles the present worker has yet to be told are dropped
+
+    def open(self) -> None:
+        """Start the worker and have it open the document now, where the first call would otherwise."""
+        with self._lock:
+            self._worker(self._deadline())
+
+    def close(self) -> None:
+        """End the worker, once a call another thread is making on it has ended. Every call from now on raises
+        ValueError, and so does one still waiting for its turn."""
+        self._resources.closed = True  # at once: a call still waiting for the lock finds it closed
+        with self._lock:
+            self._resources.close()
+
+    def check(self) -> None:
+        """Raise unless the session can be read through: ValueError once it is closed, RuntimeError in a process
+        forked after it was opened."""
+        resources = self._resources
+        if resources.closed:
+            raise ValueError("the document is closed")
+        if os.getpid() != resources.pid:
+            # Its worker and the pipe to it are the parent's, which would read the replies meant for this process.
+            raise RuntimeError("the document was opened in the process this one was forked from: open it again here")
+
+    @property
+    def worker_pid(self) -> int | None:
+        """The process ID of the present worker, or None between workers."""
+        worker = self._resources.worker
+        return None if worker is None else worker.process.pid
+
+    @contextmanager
+    def reading(self, page: int) -> Generator[Callable[..., Any]]:
+        """`read(method, *arguments)`, which calls a method of pdfguard's own reader in the worker for `page`.
+        Every call through it is made within one time limit and in one worker, and no other call on the session
+        comes between them."""
+        with self._lock:
+            deadline = self._deadline()
+            worker = self._worker(deadline)
+            yield lambda method, *arguments: self._read(worker, page, deadline, method, *arguments)
+
+    def segment(self, size: int) -> SharedMemory:
+        """A shared memory segment of at least `size` bytes, kept for the next bitmap. Only within `reading`."""
+        resources = self._resources
+        if resources.segment is None or resources.segment.size < size:
+            # Let go of the old segment first, so a failure to make the new one leaves none behind.
+            old, resources.segment = resources.segment, None
+            if old is not None:
+                old.close()
+                old.unlink()
+            resources.segment = SharedMemory(create=True, size=size)
+        return resources.segment
+
+    def ask(self, op: str, *arguments: Any) -> Any:
+        """What the worker answers to a request on its objects: what a `Remote` asks."""
+        with self._lock:
+            deadline = self._deadline()
+            generation = self.generation
+            buffer = io.BytesIO()
+            pickler = _Request(buffer, self)
+            pickler.dump((op, *arguments))  # raises Lost for an object of a worker that is gone
+            worker = self._worker(deadline)
+            if pickler.bound and self.generation != generation:
+                raise Lost(LOST)  # the worker had died since the last call
+            return self._request(worker, None, deadline, buffer.getvalue())
+
+    def methods(self, remote: Remote) -> frozenset[str]:
+        kind = remote._pdfguard.kind
+        known = _METHODS.get(kind)
+        if known is None:
+            known = _METHODS[kind] = self.ask("methods", remote)
+        return known
+
+    def holds(self, handle: int, kind: str) -> Remote:
+        """A `Remote` for an object the present worker has come to hold for the caller."""
+        remote = Remote(_Held(self, handle, self.generation, kind))
+        # The finalizer may run at any moment, in any thread: it only leaves a note for the next call.
+        weakref.finalize(remote, self._dropped.append, (self.generation, handle))
+        self._live += 1
+        return remote
+
+    def shared(self, handle: int, kind: str) -> Remote:
+        """A `Remote` for an object that every worker holds under `handle`, of the type named `kind`."""
+        return Remote(_Held(self, handle, None, kind))
+
+    def _deadline(self) -> float:
+        return time.monotonic() + self.limits.timeout_s
+
+    def _read(self, worker: WorkerProcess, page: int | None, deadline: float, method: str, *arguments: Any) -> Any:
+        """What pdfguard's own reader in `worker` gives for the page."""
+        buffer = io.BytesIO()
+        reader = self.shared(READER, "pdfguard._worker.Reader")
+        _Request(buffer, self).dump(("call", reader, method, arguments, {}))
+        return self._request(worker, page, deadline, buffer.getvalue())
+
+    def _worker(self, deadline: float) -> WorkerProcess:
+        """A worker with this document open: the one from the last call, or a
+        new one if that was lost, has died since, or holds too much to keep."""
+        self.check()
+        resources = self._resources
+        while self._dropped:
+            generation, handle = self._dropped.popleft()
+            if generation == self.generation:
+                self._live -= 1
+                self._released.append(handle)
+        worker = resources.worker
+        # A worker is not recycled from under objects the caller holds.
+        if worker is not None and (
+            worker.process.poll() is not None or (worker.footprint > self._recycle and self._live == 0)
+        ):
+            self._give_up()
+            worker = None
+        if worker is None:
+            worker = resources.worker = started()
+            try:
+                self._read(worker, None, deadline, "open", self.path, self.password)
+            except BaseException:
+                # A worker without the document open can answer nothing else.
+                self._give_up()
+                raise
+        return worker
+
+    def _give_up(self) -> None:
+        """End the present worker, if it has not ended, and with it every object the caller holds from it."""
+        worker = self._resources.worker
+        if worker is not None:
+            worker.kill()
+            self._resources.worker = None
+        self.generation += 1
+        self._live = 0
+        self._released.clear()
+
+    def _request(self, worker: WorkerProcess, page: int | None, deadline: float, request: bytes) -> Any:
+        """What the worker answers to `request`, made for `page`. A `PdfError` it raises carries the page."""
+        # The worker reads the header first and apart: the most bytes a reply to a call on pypdfium2's API may
+        # be, and the handles the caller has dropped.
+        header = pickle.dumps((self._result_limit, self._released))
+        self._released = []
+        try:
+            try:
+                reply = worker.request(header + request, deadline, self.limits.memory_mib * MIB, self._reply_limit)
+            except BaseException:
+                self._give_up()  # request() has ended it
+                raise
+            status, value = _Reply(io.BytesIO(reply), self).load()
+            if status == "raise":
+                raise value
+            return value
+        except PdfError as error:
+            error.page = page
+            raise

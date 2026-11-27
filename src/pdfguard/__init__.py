@@ -18,15 +18,10 @@ other pages stay readable.
         document.pdf  # the document as pypdfium2 has it, in the worker
 """
 
-from pdfguard._guard import (
-    Bitmap,
-    Color,
+from pdfguard._errors import (
     Crashed,
     Damaged,
-    Document,
     Encrypted,
-    Guard,
-    Limits,
     Lost,
     MemoryExceeded,
     PdfError,
@@ -34,7 +29,9 @@ from pdfguard._guard import (
     TextTooLong,
     Timeout,
 )
+from pdfguard._guard import Bitmap, Color, Document, Guard
 from pdfguard._process import warm
+from pdfguard._session import Limits
 
 open = Document
 

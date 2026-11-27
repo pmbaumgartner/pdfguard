@@ -1,6 +1,7 @@
 """What happens to documents that cannot be read, or not within the limits."""
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import psutil
 import pytest
 
 import pdfguard
-from pdfguard import _guard, _process
+from pdfguard import _process, _session
 from pdfguard._footprint import footprint
 
 Pdfs = Callable[[str], Path]
@@ -225,7 +226,7 @@ def test_a_bitmap_that_finds_no_shared_memory_fails_and_the_document_reads_on(
         raise OSError(28, "No space left on device")
 
     with monkeypatch.context() as patch:
-        patch.setattr(_guard, "SharedMemory", full)
+        patch.setattr(_session, "SharedMemory", full)
         with pytest.raises(OSError):
             document.guard.render(0, dpi=144)  # a larger segment than the first
     assert document.guard.render(0).width == 100
@@ -292,3 +293,13 @@ def test_a_file_that_is_not_a_pdf_is_damaged(tmp_path: Path) -> None:
 def test_a_missing_file_is_the_usual_error(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         pdfguard.open(tmp_path / "nowhere.pdf")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows removes no file that a process has open")
+def test_a_file_gone_before_a_new_worker_opens_it_is_the_usual_error(pdf: Pdfs, tmp_path: Path) -> None:
+    file = Path(shutil.copy(pdf("report"), tmp_path))
+    # Any worker holds more than 1 MiB: the next call replaces it, and the new one opens the file again.
+    with pdfguard.open(file, limits=pdfguard.Limits(recycle_mib=1)) as document:
+        file.unlink()
+        with pytest.raises(FileNotFoundError):
+            document.guard.text(0)

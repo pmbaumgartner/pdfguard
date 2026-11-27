@@ -146,6 +146,9 @@ Memory is sampled every 20 ms, so a worker can pass the limit by what it allocat
 stopped. A worker's memory is what its system charges the process with: the physical footprint on macOS,
 resident and swapped memory on Linux, the commit charge on Windows.
 
+`document.worker_pid` is the process ID of the worker serving the document now, the first with `workers=`, or
+`None` between workers: to watch it from outside, or to see when it was replaced.
+
 ## Errors
 
 All are subclasses of `PdfError`. From `document.guard.text` and `document.guard.render` they carry the index
