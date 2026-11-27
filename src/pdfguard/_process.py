@@ -66,16 +66,16 @@ class WorkerProcess:
                 self.process.kill()
             raise
         self._watch = threading.Condition()
-        self._limits: tuple[float, int] | None = None  # the deadline and memory limit of the request under watch
-        self._lost: WorkerLost | None = None  # why the watchdog killed the worker
-        self._watching = False  # whether the watchdog thread runs
+        self._watched_limits: tuple[float, int] | None = None
+        self._kill_reason: WorkerLost | None = None
+        self._watchdog_running = False
         self._ended = False
         _workers.add(self)
 
     def request(
-        self, messages: list[bytes | memoryview], deadline: float, memory_bytes: int, reply_limit_bytes: int
+        self, messages: list[bytes | memoryview], deadline: float, memory_bytes: int, read_limit_bytes: int
     ) -> bytes:
-        """The worker's reply to `messages`, of at most `reply_limit_bytes`. A
+        """The worker's reply to `messages`, of at most `read_limit_bytes`. A
         worker that runs past `deadline`, or holds or is refused more than
         `memory_bytes`, is killed, and raises `TimedOut` or `MemoryExceeded`;
         one that dies, or whose reply is longer, raises `Crashed`. The limits
@@ -86,16 +86,16 @@ class WorkerProcess:
             try:
                 self.cap.limit(memory_bytes)
                 with self._watch:
-                    self._limits = deadline, memory_bytes
-                    if self._watching:
+                    self._watched_limits = deadline, memory_bytes
+                    if self._watchdog_running:
                         self._watch.notify()
                     else:
-                        self._watching = True
+                        self._watchdog_running = True
                         threading.Thread(target=self._watchdog, name="pdfguard watchdog", daemon=True).start()
                 # Blocking: a worker the watchdog kills closes the channel, which ends a send or a receive.
                 for message in messages:
                     self.channel.send_bytes(message)
-                reply = self.channel.recv_bytes(reply_limit_bytes)
+                reply = self.channel.recv_bytes(read_limit_bytes)
                 self._unwatch()  # the limits hold for a reply too, however soon it comes
             except (EOFError, OSError):
                 # The channel closed under us, or carried a reply over the size limit.
@@ -117,9 +117,10 @@ class WorkerProcess:
     def _unwatch(self) -> None:
         """Stop watching the request, and raise the limit the worker passed, if it passed one by now."""
         with self._watch:
-            limits, self._limits = self._limits, None
-            lost = self._lost if limits is None else self._passed(*limits)
-            self._lost = None
+            limits, self._watched_limits = self._watched_limits, None
+            # None: the watchdog has killed the worker already, and left the reason.
+            lost = self._kill_reason if limits is None else self._passed(*limits)
+            self._kill_reason = None
         if lost is not None:
             raise lost
 
@@ -138,17 +139,17 @@ class WorkerProcess:
         request has come for `IDLE_S`."""
         with self._watch:
             while not self._ended:
-                if self._limits is None:
-                    if not self._watch.wait_for(lambda: self._limits is not None or self._ended, IDLE_S):
+                if self._watched_limits is None:
+                    if not self._watch.wait_for(lambda: self._watched_limits is not None or self._ended, IDLE_S):
                         break
                     continue
-                lost = self._passed(*self._limits)
+                lost = self._passed(*self._watched_limits)
                 if lost is None:
                     self._watch.wait(POLL_S)
                     continue
-                self._limits, self._lost = None, lost
+                self._watched_limits, self._kill_reason = None, lost
                 self.process.kill()
-            self._watching = False
+            self._watchdog_running = False
 
     def kill(self) -> None:
         """End the worker now; a second call does nothing. The worker holds nothing that needs a clean exit."""
@@ -201,7 +202,7 @@ def take_worker() -> WorkerProcess:
             if spare.process.poll() is None:
                 worker = spare
             else:
-                spare.kill()  # it died while idle
+                spare.kill()
         # A spare that cannot be started is no failure of the document's.
         with suppress(OSError):
             _top_up()

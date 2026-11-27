@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from conftest import RECYCLE_EVERY_CALL
 
 import pdfguard
 
@@ -68,8 +69,7 @@ def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) ->
 
 
 def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) -> None:
-    # Any worker holds more than 1 MiB.
-    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(recycle_mib=1)) as document:
+    with pdfguard.open(pdf("report"), limits=RECYCLE_EVERY_CALL) as document:
         page = document.pdf[0]
         worker = document.worker_pids
         assert document.text(1) == "Page two of the report"

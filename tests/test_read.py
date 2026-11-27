@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from conftest import RECYCLE_EVERY_CALL
 
 import pdfguard
 
@@ -109,8 +110,7 @@ def test_a_negative_index_counts_from_the_end(pdf: Pdfs) -> None:
 
 
 def test_a_document_opens_from_its_bytes(pdf: Pdfs) -> None:
-    # Any worker holds more than 1 MiB: the second call is read by a new worker, given the bytes again.
-    with pdfguard.open(pdf("report").read_bytes(), limits=pdfguard.Limits(recycle_mib=1)) as document:
+    with pdfguard.open(pdf("report").read_bytes(), limits=RECYCLE_EVERY_CALL) as document:
         first = document.worker_pids
         assert document.text(0) == "Page one of the report"
         assert document.worker_pids != first
@@ -118,8 +118,7 @@ def test_a_document_opens_from_its_bytes(pdf: Pdfs) -> None:
 
 
 def test_a_document_that_needs_a_password_opens_with_it_in_every_worker(encrypted: Path) -> None:
-    # Any worker holds more than 1 MiB: the call is read by a new worker, which opens the document again.
-    with pdfguard.open(encrypted, password="secret", limits=pdfguard.Limits(recycle_mib=1)) as document:
+    with pdfguard.open(encrypted, password="secret", limits=RECYCLE_EVERY_CALL) as document:
         first = document.worker_pids
         assert document.text(0) == ""
         assert document.worker_pids != first

@@ -89,7 +89,7 @@ for `document.text` and `document.render`, and `None` for anything else.
   - `TimedOut`: the call passed `timeout_s`.
   - `MemoryExceeded`: the worker passed `memory_mib`.
   - `Crashed`: the worker died, which is what a crash in PDFium looks like from outside.
-- `Encrypted`: the document needs a password, or a different one.
+- `Encrypted`: the document needs a password, or a different one, or uses encryption PDFium doesn't support.
 - `Damaged`: PDFium cannot read the document or the page. A `PdfiumError` from pypdfium2's API arrives as this.
 - `TextTooLong`: the page has more text than `max_text_chars`.
 - `ResultTooLarge`: a call on pypdfium2's API gave back more than `max_result_mib`.

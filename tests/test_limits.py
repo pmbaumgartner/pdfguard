@@ -13,6 +13,7 @@ from pathlib import Path
 
 import psutil
 import pytest
+from conftest import RECYCLE_EVERY_CALL
 
 import pdfguard
 from pdfguard import _document, _process
@@ -33,6 +34,14 @@ def workers() -> set[int]:
             if "pdfguard._worker" in child.cmdline():
                 found.add(child.pid)
     return found
+
+
+def daemon(target: Callable[[], object]) -> threading.Thread:
+    """`target`, started in a daemon thread: one that never returns fails its test, joined with a timeout, without
+    holding up the end of the run."""
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread
 
 
 def wait_until(condition: Callable[[], bool], seconds: float) -> bool:
@@ -98,11 +107,9 @@ def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
         except pdfguard.PdfError as error:
             failures.append(error)
 
-    # A daemon, joined with a timeout: a request that never ends fails the test without holding up the run. The
-    # document is closed only once it has ended, since closing waits for it.
-    thread = threading.Thread(target=request, daemon=True)
+    # The document is closed only once the request has ended, since closing waits for it.
     started = time.monotonic()
-    thread.start()
+    thread = daemon(request)
     thread.join(timeout=5)
     assert not thread.is_alive(), "the request outlived its time limit"
     assert time.monotonic() - started < 2
@@ -129,11 +136,9 @@ def test_a_call_after_the_worker_was_idle_fails_on_time(pdf: Pdfs, idle_s: float
         except pdfguard.PdfError as error:
             failures.append(error)
 
-    # A daemon, joined with a timeout: a call that never ends fails the test without holding up the run. The
-    # document is closed only once it has ended, since closing waits for it.
-    thread = threading.Thread(target=request, daemon=True)
+    # The document is closed only once the call has ended, since closing waits for it.
     started = time.monotonic()
-    thread.start()
+    thread = daemon(request)
     thread.join(timeout=5)
     assert not thread.is_alive(), "the call outlived its time limit"
     assert time.monotonic() - started < 2
@@ -195,14 +200,9 @@ def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(p
         except ValueError as error:
             closed.append(error)
 
-    # Daemons: a thread that never returns fails the test without holding up the end of the run.
-    renders = [threading.Thread(target=render, daemon=True) for _ in range(2)]
-    texts = [threading.Thread(target=text, daemon=True) for _ in range(4)]
-    for thread in renders:
-        thread.start()
+    renders = [daemon(render) for _ in range(2)]
     time.sleep(0.3)  # both workers drawing, which takes seconds
-    for thread in texts:
-        thread.start()
+    texts = [daemon(text) for _ in range(4)]
     time.sleep(0.2)  # every text waiting for a worker
     document.close()
     for thread in renders + texts:
@@ -212,8 +212,7 @@ def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(p
 
 
 def test_a_page_waiting_for_a_worker_takes_the_first_one_let_go(pdf: Pdfs) -> None:
-    # Closed only once every call has ended, since closing waits for them: a call that never ends fails the test
-    # without holding up the run.
+    # Closed only once every call has ended, since closing waits for them.
     document = pdfguard.open(pdf("report"), limits=pdfguard.Limits(timeout_s=30), workers=2)
     (first,) = document.worker_pids
 
@@ -222,18 +221,15 @@ def test_a_page_waiting_for_a_worker_takes_the_first_one_let_go(pdf: Pdfs) -> No
             document.pdf.get_page_size(0)
 
     psutil.Process(first).suspend()
-    # Daemons: a thread that never returns fails the test without holding up the end of the run.
-    held = threading.Thread(target=through_pdf, daemon=True)
-    held.start()
+    held = daemon(through_pdf)
     time.sleep(0.3)  # the call through `pdf` holding the first worker
     assert document.text(1) == "Page two of the report"  # through a second
     _, second = document.worker_pids
     psutil.Process(second).suspend()
     texts: list[str] = []
-    reads = [threading.Thread(target=lambda: texts.append(document.text(1)), daemon=True) for _ in range(2)]
-    reads[0].start()
+    reads = [daemon(lambda: texts.append(document.text(1)))]
     time.sleep(0.3)  # holding the second worker
-    reads[1].start()
+    reads.append(daemon(lambda: texts.append(document.text(1))))
     time.sleep(0.3)  # waiting, with both workers held
     psutil.Process(second).resume()
     for thread in reads:
@@ -442,8 +438,7 @@ def test_a_missing_file_is_the_usual_error(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows removes no file that a process has open")
 def test_a_file_gone_before_a_new_worker_opens_it_is_the_usual_error(pdf: Pdfs, tmp_path: Path) -> None:
     file = Path(shutil.copy(pdf("report"), tmp_path))
-    # Any worker holds more than 1 MiB: the next call replaces it, and the new one opens the file again.
-    with pdfguard.open(file, limits=pdfguard.Limits(recycle_mib=1)) as document:
+    with pdfguard.open(file, limits=RECYCLE_EVERY_CALL) as document:
         file.unlink()
         with pytest.raises(FileNotFoundError):
             document.text(0)

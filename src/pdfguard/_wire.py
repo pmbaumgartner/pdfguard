@@ -1,5 +1,5 @@
 """What the calling process and the worker share: the channel between them, the
-fixed handles of the objects that every worker holds, and the bytes per pixel of each color."""
+fixed handles of the objects that every worker keeps, and the bytes per pixel of each color."""
 
 import sys
 

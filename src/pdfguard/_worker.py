@@ -6,11 +6,11 @@ Windows a handle, and carries one request at a time and its reply, both
 pickled. The standard input is a pipe that carries nothing, and whose end says
 the calling process is gone.
 
-A request acts on an object held here: it reads or sets an attribute of it,
+A request acts on an object kept here: it reads or sets an attribute of it,
 calls it, or calls one of its methods. What comes of that is copied into the
 reply if it can be, as numbers, text, containers and images can. Anything else,
 and every object of pypdfium2's or of ctypes', stays here, and the reply
-carries a handle to it for later requests to name. Three objects are held under
+carries a handle to it for later requests to name. Three objects are kept under
 fixed handles: pdfguard's `Reader`, the pypdfium2 module and, once the
 reader has opened it, the document.
 
@@ -55,15 +55,15 @@ PDFIUM_PACKAGES = {"pypdfium2", "pypdfium2_raw"}
 # Packages whose objects are never copied to the calling process: pypdfium2's
 # would load PDFium there to be unpickled, and ctypes' are addresses in this
 # process's memory.
-HELD = PDFIUM_PACKAGES | {"ctypes", "_ctypes"}
+STAYING_PACKAGES = PDFIUM_PACKAGES | {"ctypes", "_ctypes"}
 NOTHING = object()
 
 
 @contextmanager
-def shared_pixels(segment: str, size: int) -> Generator[int]:
+def shared_pixels(segment_name: str, size: int) -> Generator[int]:
     """The address of the first `size` bytes of the calling process's shared memory segment."""
     # Untracked: the segment belongs to the calling process, which removes it.
-    memory = SharedMemory(name=segment, track=False)
+    memory = SharedMemory(name=segment_name, track=False)
     try:
         assert memory.buf is not None  # None only once the segment is closed
         pixels = (ctypes.c_ubyte * size).from_buffer(memory.buf)
@@ -83,7 +83,7 @@ class Reader:
         self.objects = objects
 
     def open(self, source: str | ctypes.Array, password: str | None) -> None:
-        """Open the document, a file's path or the document itself, to be held under the handle PDF. PDFium reads
+        """Open the document, a file's path or the document itself, to be kept under the handle PDF. PDFium reads
         the document in place, from the memory it was received into."""
         if isinstance(source, str):
             # pypdfium2's own error for a file it cannot find has no errno, where this one is the usual.
@@ -108,7 +108,7 @@ class Reader:
             raise ValueError("the document was closed in the worker, through Document.pdf")
         return document
 
-    def page(self, index: int) -> tuple[pdfium.PdfDocument, int]:
+    def resolve_index(self, index: int) -> tuple[pdfium.PdfDocument, int]:
         """The document, and the index of one of its pages as it has them now: `index`, or counted from the end
         if it is negative."""
         document = self.document
@@ -118,19 +118,19 @@ class Reader:
         return document, index % pages
 
     def page_size(self, index: int) -> tuple[float, float]:
-        document, index = self.page(index)
+        document, index = self.resolve_index(index)
         # Read from the page's dictionary: its content is not parsed.
         return document.get_page_size(index)
 
-    def render(self, index: int, width: int, height: int, color: str, segment: str) -> None:
+    def render(self, index: int, width: int, height: int, color: str, segment_name: str) -> None:
         """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels,
         over the white the calling process has filled them with."""
         bitmap_format, color_flags = FORMATS[color]
         channels = BYTES_PER_PIXEL[color]
-        document, index = self.page(index)
-        with closing(document[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
+        document, index = self.resolve_index(index)
+        with closing(document[index]) as page, shared_pixels(segment_name, width * height * channels) as address:
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
-            bitmap = raw.FPDFBitmap_CreateEx(width, height, bitmap_format, pixels, width * channels)
+            bitmap = raw.FPDFBitmap_CreateEx(width, height, bitmap_format, address, width * channels)
             if not bitmap:
                 raise Damaged(f"PDFium made no {width}x{height} bitmap")
             try:
@@ -143,7 +143,7 @@ class Reader:
                 raw.FPDFBitmap_Destroy(bitmap)
 
     def text(self, index: int, max_chars: int) -> str:
-        document, index = self.page(index)
+        document, index = self.resolve_index(index)
         with closing(document[index]) as page, closing(page.get_textpage()) as textpage:
             count = textpage.count_chars()
             if count > max_chars:
@@ -159,10 +159,10 @@ def package(obj: object) -> str | None:
 
 
 def stays(obj: object) -> bool:
-    """Whether `obj` is held here, with a handle going to the calling process, instead of being copied there."""
+    """Whether `obj` stays here, with a handle going to the calling process, instead of being copied there."""
     if isinstance(obj, (types.ModuleType, types.GeneratorType, types.MethodType)):
         return True
-    return package(obj) in HELD
+    return package(obj) in STAYING_PACKAGES
 
 
 def call(target: Any, name: str | None, arguments: tuple[Any, ...], keywords: dict[str, Any]) -> Any:
@@ -175,8 +175,6 @@ def iterate(target: Iterable[Any]) -> Iterator[Any]:
     return target if isinstance(target, types.GeneratorType) else (item for item in target)
 
 
-# What a request can do with an object: what the calling process asks of a `Remote` for it, an attribute read
-# or set, a call, or what Python's own syntax does with it (`len(a)`, `a[b]`, `for b in a`).
 OPERATIONS: dict[str, Callable[..., Any]] = {
     "get": getattr,
     "set": setattr,
@@ -191,8 +189,8 @@ OPERATIONS: dict[str, Callable[..., Any]] = {
 }
 
 
-class Request(pickle.Unpickler):
-    """Unpickles a request: a handle comes out as the object held under it, and a buffer's place as the buffer."""
+class RequestUnpickler(pickle.Unpickler):
+    """Unpickles a request: a handle comes out as the object kept under it, and a buffer's place as the buffer."""
 
     def __init__(self, file: io.BytesIO, objects: dict[int, Any], buffers: list[ctypes.Array]) -> None:
         super().__init__(file)
@@ -214,27 +212,27 @@ def receive(channel: Channel, size: int) -> ctypes.Array:
     return buffer
 
 
-class Reply(pickle.Pickler):
+class ReplyPickler(pickle.Pickler):
     """Pickles a reply: an object that stays here goes in as a new handle to it, with the name of its type."""
 
-    def __init__(self, file: io.BytesIO, server: "Server", always_held: object) -> None:
+    def __init__(self, file: io.BytesIO, server: "Server", staying: object) -> None:
         super().__init__(file, protocol=5)
         self.server = server
-        self.always_held = always_held  # an object to hold here even if it could be copied
-        self.held: list[int] = []
+        self.staying = staying  # an object that stays here even if it could be copied
+        self.new_handles: list[int] = []
 
     @override
     def persistent_id(self, obj: object) -> tuple[int, str] | None:
-        if obj is not self.always_held and not stays(obj):
+        if obj is not self.staying and not stays(obj):
             return None
         handle = next(self.server.handles)
         self.server.objects[handle] = obj
-        self.held.append(handle)
+        self.new_handles.append(handle)
         kind = type(obj)
         return handle, f"{kind.__module__}.{kind.__qualname__}"
 
 
-class Bounded(io.BytesIO):
+class BoundedBuffer(io.BytesIO):
     """A buffer that refuses to hold more than `limit` bytes: a result over the limit fails as it is pickled,
     before a copy of it costs as much as the result again."""
 
@@ -249,7 +247,7 @@ class Bounded(io.BytesIO):
         return super().write(data)
 
 
-class ErrorCopy(pickle.Pickler):
+class ErrorPickler(pickle.Pickler):
     """Pickles an error to be raised in the calling process, which must not need pypdfium2 to unpickle it: no
     part of it can be pypdfium2's, neither its type nor anything it carries."""
 
@@ -278,55 +276,55 @@ class Server:
         for handle in dropped:
             self.objects.pop(handle, None)
         try:
-            op, *arguments = Request(stream, self.objects, buffers).load()
-            return self.gives(OPERATIONS[op](*arguments), limit)
+            op, *arguments = RequestUnpickler(stream, self.objects, buffers).load()
+            return self.result_reply(OPERATIONS[op](*arguments), limit)
         except pdfium.PdfiumError as error:
-            return raises(Damaged(str(error)), limit)
+            return error_reply(Damaged(str(error)), limit)
         except Exception as error:
-            return raises(error, limit)
+            return error_reply(error, limit)
 
-    def gives(self, result: Any, limit: int) -> memoryview:
+    def result_reply(self, result: Any, limit: int) -> memoryview:
         """The reply that gives `result`, in at most `limit` bytes."""
         try:
-            return self.pickled(result, NOTHING, limit)
+            return self.pickle_result(result, NOTHING, limit)
         except ResultTooLarge:
             raise
         except Exception:
-            # It cannot be copied to the calling process: hold all of it here.
-            return self.pickled(result, result, limit)
+            # It cannot be copied to the calling process: keep all of it here.
+            return self.pickle_result(result, result, limit)
 
-    def pickled(self, result: Any, always_held: object, limit: int) -> memoryview:
-        buffer = Bounded(limit)
-        reply = Reply(buffer, self, always_held)
+    def pickle_result(self, result: Any, staying: object, limit: int) -> memoryview:
+        buffer = BoundedBuffer(limit)
+        reply = ReplyPickler(buffer, self, staying)
         try:
             reply.dump(("ok", result))
         except BaseException:
-            self.release(reply.held)
+            self.drop(reply.new_handles)
             raise
         return buffer.getbuffer()
 
-    def release(self, handles: list[int]) -> None:
+    def drop(self, handles: list[int]) -> None:
         for handle in handles:
             del self.objects[handle]
 
 
-def raises(error: Exception, limit: int) -> bytes | memoryview:
+def error_reply(error: Exception, limit: int) -> bytes | memoryview:
     """The reply that raises `error` in the calling process, in at most `limit` bytes: as itself, unless it is
     pypdfium2's, or carries something of pypdfium2's, which would have pypdfium2 imported there to be unpickled.
     An error over the limit fails as it is pickled, as a result does, and raises `ResultTooLarge` instead."""
     try:
         try:
-            return pickled_error(ErrorCopy, error, limit)
+            return pickle_error(ErrorPickler, error, limit)
         except ResultTooLarge:
             raise
         except Exception:
-            return pickled_error(pickle.Pickler, RuntimeError(f"{type(error).__qualname__}: {error}"), limit)
+            return pickle_error(pickle.Pickler, RuntimeError(f"{type(error).__qualname__}: {error}"), limit)
     except ResultTooLarge:
         return pickle.dumps(("raise", ResultTooLarge(f"the error is over the limit of {limit} bytes when copied")))
 
 
-def pickled_error(pickler: type[pickle.Pickler], error: Exception, limit: int) -> memoryview:
-    buffer = Bounded(limit)
+def pickle_error(pickler: type[pickle.Pickler], error: Exception, limit: int) -> memoryview:
+    buffer = BoundedBuffer(limit)
     pickler(buffer).dump(("raise", error))
     return buffer.getbuffer()
 

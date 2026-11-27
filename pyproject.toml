@@ -1,7 +1,7 @@
 [project]
 name = "pdfguard"
 version = "0.1.0"
-description = "Read PDFs with pypdfium2 in a supervised child process: time and memory limits, and errors instead of crashes"
+description = "Read PDFs with pypdfium2 in a worker process: time and memory limits, and errors instead of crashes"
 readme = "README.md"
 authors = [
     { name = "Peter Baumgartner", email = "5107405+pmbaumgartner@users.noreply.github.com" }

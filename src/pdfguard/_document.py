@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 type Color = Literal["gray", "rgb"]
 
 WHITE = 0xFF  # every byte of a white pixel, in either color: there is no alpha
-MODES = {"gray": "L", "rgb": "RGB"}  # Pillow's, by color
+PIL_MODES = {"gray": "L", "rgb": "RGB"}
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,7 @@ class Bitmap:
         """The bitmap as a Pillow image, in mode "L" or "RGB"."""
         from PIL import Image
 
-        return Image.frombytes(MODES[self.color], (self.width, self.height), self.data)
+        return Image.frombytes(PIL_MODES[self.color], (self.width, self.height), self.data)
 
     def to_numpy(self) -> "numpy.ndarray":
         """The bitmap as a numpy array of `height` rows of `width` pixels, each of
@@ -106,9 +106,8 @@ class Document:
             with open(source, "rb"):
                 pass
         self._workers = workers
-        # Notified whenever a slot is let go: the one account of which slots calls hold, for every slot.
-        self._turn = threading.Condition()
-        self._first = Slot(source, password, limits or Limits(), self._turn)  # `pdf`'s
+        self._claims = threading.Condition()
+        self._first = Slot(source, password, limits or Limits(), self._claims)  # `pdf`'s
         # A slot for each worker, the first first: the others are made when `text` or `render` first needs them.
         self._slots = [self._first]
         try:
@@ -130,20 +129,20 @@ class Document:
 
     def close(self) -> None:
         """End the document's workers. Reading a closed document raises ValueError."""
-        with self._turn:
-            slots = list(self._slots)  # all of them: none is made once the first is refused
+        with self._claims:
+            slots = list(self._slots)  # all of them: none is made once the first is closed
             # Every slot at once, before any call ends: a thread that has a slot and has yet to read through it
             # finds it closed, as does every thread waiting for one, notified here.
             for slot in slots:
-                slot.refuse()
-            self._turn.notify_all()
+                slot.mark_closed()
+            self._claims.notify_all()
         for slot in slots:
             slot.close()
 
     def text(self, index: int) -> str:
         """The page's text, in the order PDFium reads it."""
         index = operator.index(index)
-        with self._free_slot() as slot, slot.reading(index) as read:
+        with self._claim_slot() as slot, slot.reading(index) as read:
             return read("text", index, slot.limits.max_text_chars)
 
     def render(
@@ -172,13 +171,13 @@ class Document:
         if color not in BYTES_PER_PIXEL:
             raise ValueError(f"color must be one of {sorted(BYTES_PER_PIXEL)}")
         index = operator.index(index)
-        # One worker for both steps: the page is not opened again between them.
-        with self._free_slot() as slot, slot.reading(index) as read:
-            points = read("page_size", index)
-            if not all(math.isfinite(edge) and edge > 0 for edge in points):
-                raise Damaged(f"the page's size is {points[0]} x {points[1]} points", index)
-            scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(points)
-            width, height = _pixels(points, scale, slot.limits.max_pixels)
+        # One worker and one deadline for both requests: no other call can change the page between them.
+        with self._claim_slot() as slot, slot.reading(index) as read:
+            size_pt = read("page_size", index)
+            if not all(math.isfinite(edge) and edge > 0 for edge in size_pt):
+                raise Damaged(f"the page's size is {size_pt[0]} x {size_pt[1]} points", index)
+            scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(size_pt)
+            width, height = _bitmap_size(size_pt, scale, slot.limits.max_pixels)
             size = width * height * BYTES_PER_PIXEL[color]
             # A segment for this bitmap alone: one kept for the next would hold its room in /dev/shm for as long as
             # the document is open.
@@ -212,7 +211,7 @@ class Document:
     def worker_pids(self) -> tuple[int, ...]:
         """The process IDs of the workers serving this document now, the first worker's first if it has one;
         a worker that was lost has none until the next call that needs it."""
-        with self._turn:
+        with self._claims:
             slots = list(self._slots)
         return tuple(pid for slot in slots if (pid := slot.worker_pid) is not None)
 
@@ -229,30 +228,31 @@ class Document:
         """
         # Typed as what it stands for, so that pypdfium2's names and signatures are checked and completed. It is a
         # `Remote`, as is every pypdfium2 object it gives; `pdfium` is a module, which no annotation can name.
-        return cast("PdfDocument", self._first.fixed(PDF, "pypdfium2._helpers.document.PdfDocument"))
+        return cast("PdfDocument", self._first.fixed_remote(PDF, "pypdfium2._helpers.document.PdfDocument"))
 
     @property
     def pdfium(self) -> Any:
         """The `pypdfium2` module in the worker, for its raw API and its other classes, as a `Remote`."""
-        return self._first.fixed(PDFIUM, "builtins.module")
+        return self._first.fixed_remote(PDFIUM, "builtins.module")
 
     @contextmanager
-    def _free_slot(self) -> Generator[Slot]:
-        """A slot to read a page through, held for this call alone: the first that no call holds, so that a
+    def _claim_slot(self) -> Generator[Slot]:
+        """A slot to read a page through, claimed for this call alone: the first that no call has claimed, so that a
         caller with one thread sees what it changed through `pdf`, or a new one, of which there come to be as
         many as are needed at once, up to `workers`; or, when there can be no other, the first to be let go."""
-        with self._turn:
+        with self._claims:
             while True:
-                self._first.check()  # each time round: the document may have been closed while this thread waited
-                slot = next((slot for slot in self._slots if not slot.held), None)
+                # Each time round: the document may have been closed while this thread waited.
+                self._first.check_usable()
+                slot = next((slot for slot in self._slots if not slot.claimed), None)
                 if slot is None and len(self._slots) < self._workers:
                     # It starts its worker in the call that first reads through it, within that call's time limit.
-                    slot = Slot(self._first.source, self._first.password, self._first.limits, self._turn)
+                    slot = Slot(self._first.source, self._first.password, self._first.limits, self._claims)
                     self._slots.append(slot)
                 if slot is not None:
                     break
-                self._turn.wait()
-            slot.held = True
+                self._claims.wait()
+            slot.claimed = True
         try:
             yield slot
         finally:
@@ -260,13 +260,12 @@ class Document:
 
 
 def _whiten(pixels: memoryview, size: int) -> None:
-    """Make the first `size` bytes of `pixels` white."""
     ctypes.memset((ctypes.c_ubyte * size).from_buffer(pixels), WHITE, size)
 
 
-def _pixels(points: tuple[float, float], scale: float, max_pixels: int) -> tuple[int, int]:
-    """The bitmap size for a page of `points` at `scale` pixels per point, shrunk to fit `max_pixels`."""
-    width_pt, height_pt = points
+def _bitmap_size(size_pt: tuple[float, float], scale: float, max_pixels: int) -> tuple[int, int]:
+    """The bitmap size for a page of `size_pt` at `scale` pixels per point, shrunk to fit `max_pixels`."""
+    width_pt, height_pt = size_pt
     scale = min(scale, math.sqrt(max_pixels / (width_pt * height_pt)))
     width, height = max(1, round(width_pt * scale)), max(1, round(height_pt * scale))
     # Rounding, or an edge held at one pixel, can still leave the product over.
