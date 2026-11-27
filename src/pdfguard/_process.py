@@ -43,14 +43,17 @@ class WorkerProcess:
             if sys.platform == "win32":
                 # Windows hands a child only the handles that are inheritable and listed.
                 os.set_handle_inheritable(handle, True)
-                startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
-                self.process = subprocess.Popen(
-                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, startupinfo=startup
-                )
+                startup, fds = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]}), ()
             else:
-                self.process = subprocess.Popen(
-                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(handle,)
-                )
+                startup, fds = None, (handle,)
+            self.process = subprocess.Popen(
+                command,
+                env=environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                startupinfo=startup,
+                pass_fds=fds,
+            )
         except BaseException:
             ours.close()
             raise
@@ -81,17 +84,10 @@ class WorkerProcess:
         one that dies, or whose reply is longer, raises `Crashed`. The limits
         hold from the first byte sent to the last received, while either side
         is still writing. No worker outlives an exception from here."""
-        over = f"the worker held more than {memory_bytes // 2**20} MiB"
         try:
             try:
                 self._cap.limit(memory_bytes)
-                with self._watch:
-                    self._watched_limits = deadline, memory_bytes
-                    if self._watchdog_running:
-                        self._watch.notify()
-                    else:
-                        self._watchdog_running = True
-                        threading.Thread(target=self._watchdog, name="pdfguard watchdog", daemon=True).start()
+                self._watch_request(deadline, memory_bytes)
                 # Blocking: a worker the watchdog kills closes the channel, which ends a send or a receive.
                 for message in messages:
                     self.channel.send_bytes(message)
@@ -100,19 +96,34 @@ class WorkerProcess:
             except (EOFError, OSError):
                 # The channel closed under us, or carried a reply over the size limit.
                 self._unwatch()  # a limit the worker passed is why, if it passed one
-                try:
-                    status = self.process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    raise Crashed("the worker sent a reply that could not be read") from None
-                if self._cap.has_refused():
-                    raise MemoryExceeded(over) from None  # it died of the memory it was refused
-                if status < 0:
-                    raise Crashed(f"the worker was killed by {signal.Signals(-status).name}") from None
-                raise Crashed(f"the worker exited with status {status}") from None
+                raise self._loss(memory_bytes) from None
         except BaseException:
             self.kill()
             raise
         return reply
+
+    def _watch_request(self, deadline: float, memory_bytes: int) -> None:
+        """Have the watchdog hold the request about to be made to its limits, starting the watchdog if it has ended."""
+        with self._watch:
+            self._watched_limits = deadline, memory_bytes
+            if self._watchdog_running:
+                self._watch.notify()
+            else:
+                self._watchdog_running = True
+                threading.Thread(target=self._watchdog, name="pdfguard watchdog", daemon=True).start()
+
+    def _loss(self, memory_bytes: int) -> WorkerLost:
+        """Why the worker closed the channel, or sent a reply that could not be read, where no limit it passed by the
+        last sample is why."""
+        try:
+            status = self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            return Crashed("the worker sent a reply that could not be read")
+        if self._cap.has_refused():
+            return _memory_exceeded(memory_bytes)  # it died of the memory it was refused
+        if status < 0:
+            return Crashed(f"the worker was killed by {signal.Signals(-status).name}")
+        return Crashed(f"the worker exited with status {status}")
 
     def _unwatch(self) -> None:
         """Stop watching the request, and raise the limit the worker passed, if it passed one by now."""
@@ -129,7 +140,7 @@ class WorkerProcess:
         self.footprint = footprint(self.process.pid)
         # A worker refused memory may go on without it, and answer with less than was asked.
         if self.footprint > memory_bytes or self._cap.has_refused():
-            return MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
+            return _memory_exceeded(memory_bytes)
         if time.monotonic() > deadline:
             return TimedOut("no answer within the time limit")
         return None
@@ -142,13 +153,11 @@ class WorkerProcess:
                 if self._watched_limits is None:
                     if not self._watch.wait_for(lambda: self._watched_limits is not None or self._ended, _IDLE_S):
                         break
-                    continue
-                lost = self._passed(*self._watched_limits)
-                if lost is None:
+                elif (lost := self._passed(*self._watched_limits)) is None:
                     self._watch.wait(_POLL_S)
-                    continue
-                self._watched_limits, self._kill_reason = None, lost
-                self.process.kill()
+                else:
+                    self._watched_limits, self._kill_reason = None, lost
+                    self.process.kill()
             self._watchdog_running = False
 
     def kill(self) -> None:
@@ -161,9 +170,17 @@ class WorkerProcess:
             self.process.wait()
         finally:
             self._cap.close()
-            self.channel.close()
-            assert self.process.stdin is not None  # a pipe, by the way the process was started
-            self.process.stdin.close()
+            self.close_pipes()
+
+    def close_pipes(self) -> None:
+        """Close this process's ends of the channel and of the worker's standard input."""
+        self.channel.close()
+        assert self.process.stdin is not None  # a pipe, by the way the process was started
+        self.process.stdin.close()
+
+
+def _memory_exceeded(memory_bytes: int) -> MemoryExceeded:
+    return MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
 
 
 _workers: "weakref.WeakSet[WorkerProcess]" = weakref.WeakSet()  # every worker started, until it is collected
@@ -220,9 +237,7 @@ def _forget_workers() -> None:
     global _spares_lock, _spares_wanted
     _spares_lock = threading.Lock()  # another thread may have held it at the fork
     for worker in _workers:
-        worker.channel.close()
-        assert worker.process.stdin is not None  # a pipe, by the way the process was started
-        worker.process.stdin.close()
+        worker.close_pipes()
     _spares.clear()
     _spares_wanted = 0
 

@@ -184,8 +184,7 @@ sequenceDiagram
     D->>W: page_size(index)
     W-->>D: (width_pt, height_pt), from the page dictionary
     D->>D: _bitmap_size(): scale, then fit max_pixels
-    D->>D: a new SharedMemory of size bytes (on Linux, posix_fallocate its room)
-    D->>D: _whiten(): fill with 0xFF
+    D->>D: _white_segment(): a new SharedMemory of size bytes (on Linux, posix_fallocate its room), filled with 0xFF
     D->>W: render(index, width, height, color, segment name)
     W->>W: FPDFBitmap_CreateEx over the segment, packed rows
     W->>W: FPDF_RenderPageBitmap, then FPDF_FFLDraw for form fields
@@ -247,12 +246,11 @@ which is what keeps a worker from being recycled out from under them.
 ```text
 _ready_worker(deadline)
   check_usable()                    # ValueError if closed; RuntimeError in a forked child
-  note the Remotes collected since the last call
-  if the worker has exited, or (footprint > recycle_mib and the caller holds none of its objects)
-    _retire()                       # kill it; generation += 1; every held Remote is now Stale
-  if there is no worker
-    take_worker()                   # a spare from warm(), or a new process
-    open the document in it         # failure here retires the worker too: it has no document open
+  _count_collected()                # the Remotes collected since the last call
+  return the worker if _keeps() it  # it has not exited, and holds at most recycle_mib or has objects the caller holds
+  _retire()                         # kill it; generation += 1; every held Remote is now Stale
+  take_worker()                     # a spare from warm(), or a new process
+  open the document in it           # failure here retires the worker too: it has no document open
 ```
 
 Starting a worker (`WorkerProcess.__init__`) runs `python -P -m pdfguard._worker FD`, passing one end of a
@@ -269,15 +267,15 @@ starts another in its place. `atexit` calls `warm(0)`.
 Every call claims its Slot while it runs, and there is one account of which Slots are claimed: each Slot's
 `claimed`, read and set only under the document's Condition, `_claims`, which every Slot shares. `text` and
 `render` claim any Slot through `_claim_slot()`. A call through `pdf` or `pdfium` always goes to the first Slot,
-and waits in `Slot._claim()` for that one:
+and waits in `Slot._claim()` for that one. Both go through `claim(claims, pick)` in `_slot.py`:
 
 ```text
-Document._claim_slot()              # under the Condition
-  loop
-    the first Slot in list order that no call has claimed
-    or, if there is none and there are fewer than workers=, a new Slot (its worker starts on first use)
-    or wait to be notified
-Slot.release()                      # notify_all: some wait for this Slot, others for any
+claim(claims, pick)                 # under the Condition
+  until pick() gives a Slot, wait to be notified
+    Document._free_slot             # the first Slot in list order that no call has claimed, or, if there is none
+                                    # and there are fewer than workers=, a new Slot (its worker starts on first use)
+    Slot._if_free                   # this Slot, if no call has claimed it
+  on leaving: claimed = False, notify_all   # some wait for this Slot, others for any
 ```
 
 A read waiting for a Slot is never parked behind one claimed Slot while another Slot is let go.

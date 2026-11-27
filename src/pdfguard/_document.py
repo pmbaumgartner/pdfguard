@@ -10,13 +10,13 @@ import os
 import sys
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pdfguard._errors import Damaged, WorkerLost
-from pdfguard._slot import Limits, Slot
+from pdfguard._slot import Limits, Slot, claim
 from pdfguard._wire import BYTES_PER_PIXEL, PDF, PDFIUM
 
 if TYPE_CHECKING:
@@ -162,38 +162,18 @@ class Document:
         With `partial`, a render whose worker is lost (`WorkerLost`) once
         something is drawn gives what had been drawn by then, on white, as a
         bitmap whose `complete` is False, instead of raising."""
-        if dpi is not None and long_edge is not None:
-            raise ValueError("give dpi or long_edge, not both")
-        if dpi is not None and not dpi > 0:
-            raise ValueError("dpi must be positive")
-        if long_edge is not None and operator.index(long_edge) < 1:
-            raise ValueError("long_edge must be at least 1")
-        if color not in BYTES_PER_PIXEL:
-            raise ValueError(f"color must be one of {sorted(BYTES_PER_PIXEL)}")
+        _check_render_args(dpi, long_edge, color)
         index = operator.index(index)
         # One worker and one deadline for both requests: no other call can change the page between them.
         with self._claim_slot() as slot, slot.reading(index) as read:
             size_pt = read("page_size", index)
             if not all(math.isfinite(edge) and edge > 0 for edge in size_pt):
                 raise Damaged(f"the page's size is {size_pt[0]} x {size_pt[1]} points", index)
-            scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(size_pt)
-            width, height = _bitmap_size(size_pt, scale, slot.limits.max_pixels)
+            width, height = _bitmap_size(size_pt, _scale(size_pt, dpi, long_edge), slot.limits.max_pixels)
             size = width * height * BYTES_PER_PIXEL[color]
-            # A segment for this bitmap alone: one kept for the next would hold its room in /dev/shm for as long as
-            # the document is open.
-            segment = SharedMemory(create=True, size=size)
-            try:
-                if sys.platform == "linux":
-                    # tmpfs finds a page room when it is first written, and a write that finds none in /dev/shm is a
-                    # SIGBUS, in whichever process made it: take the room for every page now, or raise OSError.
-                    # `_fd`, the segment's descriptor, is CPython's own, and has no type in typeshed.
-                    os.posix_fallocate(cast("Any", segment)._fd, 0, size)
-                pixels = segment.buf
-                assert pixels is not None  # None only once the segment is closed
-                # White, for the worker to draw on: it may be stopped before it draws anything.
-                _whiten(pixels, size)
+            with _white_segment(size) as (name, pixels):
                 try:
-                    read("render", index, width, height, color, segment.name)
+                    read("render", index, width, height, color, name)
                 except WorkerLost:
                     if not partial:
                         raise
@@ -203,9 +183,6 @@ class Document:
                         raise
                     return Bitmap(width, height, color, drawn, complete=False)
                 return Bitmap(width, height, color, bytes(pixels[:size]))
-            finally:
-                segment.close()
-                segment.unlink()
 
     @property
     def worker_pids(self) -> tuple[int, ...]:
@@ -235,32 +212,63 @@ class Document:
         """The `pypdfium2` module in the worker, for its raw API and its other classes, as a `Remote`."""
         return self._first.fixed_remote(PDFIUM, "builtins.module")
 
-    @contextmanager
-    def _claim_slot(self) -> Generator[Slot]:
+    def _claim_slot(self) -> AbstractContextManager[Slot]:
         """A slot to read a page through, claimed for this call alone: the first that no call has claimed, so that a
         caller with one thread sees what it changed through `pdf`, or a new one, of which there come to be as
         many as are needed at once, up to `workers`; or, when there can be no other, the first to be let go."""
-        with self._claims:
-            while True:
-                # Each time round: the document may have been closed while this thread waited.
-                self._first.check_usable()
-                slot = next((slot for slot in self._slots if not slot.claimed), None)
-                if slot is None and len(self._slots) < self._workers:
-                    # It starts its worker in the call that first reads through it, within that call's time limit.
-                    slot = Slot(self._first.source, self._first.password, self._first.limits, self._claims)
-                    self._slots.append(slot)
-                if slot is not None:
-                    break
-                self._claims.wait()
-            slot.claimed = True
-        try:
-            yield slot
-        finally:
-            slot.release()
+        return claim(self._claims, self._free_slot)
+
+    def _free_slot(self) -> Slot | None:
+        """The first slot no call has claimed, or a new one if there can be another; None if neither. Under `_claims`,
+        and asked again each time a slot is let go: the document may have been closed while this thread waited."""
+        self._first.check_usable()
+        slot = next((slot for slot in self._slots if not slot.claimed), None)
+        if slot is None and len(self._slots) < self._workers:
+            # It starts its worker in the call that first reads through it, within that call's time limit.
+            slot = Slot(self._first.source, self._first.password, self._first.limits, self._claims)
+            self._slots.append(slot)
+        return slot
 
 
-def _whiten(pixels: memoryview, size: int) -> None:
-    ctypes.memset((ctypes.c_ubyte * size).from_buffer(pixels), _WHITE, size)
+def _check_render_args(dpi: float | None, long_edge: int | None, color: str) -> None:
+    if dpi is not None and long_edge is not None:
+        raise ValueError("give dpi or long_edge, not both")
+    if dpi is not None and not dpi > 0:
+        raise ValueError("dpi must be positive")
+    if long_edge is not None and operator.index(long_edge) < 1:
+        raise ValueError("long_edge must be at least 1")
+    if color not in BYTES_PER_PIXEL:
+        raise ValueError(f"color must be one of {sorted(BYTES_PER_PIXEL)}")
+
+
+def _scale(size_pt: tuple[float, float], dpi: float | None, long_edge: int | None) -> float:
+    """Pixels per point: `long_edge` pixels on the page's longer edge if it is given, or else `dpi`, 72 unless given."""
+    if long_edge is not None:
+        return long_edge / max(size_pt)
+    return (72.0 if dpi is None else dpi) / 72
+
+
+@contextmanager
+def _white_segment(size: int) -> Generator[tuple[str, memoryview]]:
+    """A new shared memory segment's name and its first `size` bytes, all white, for the worker to draw on: it may be
+    stopped before it draws anything. The segment is removed on leaving.
+
+    A segment for one bitmap alone: one kept for the next would hold its room in /dev/shm for as long as the
+    document is open."""
+    segment = SharedMemory(create=True, size=size)
+    try:
+        if sys.platform == "linux":
+            # tmpfs finds a page room when it is first written, and a write that finds none in /dev/shm is a SIGBUS, in
+            # whichever process made it: take the room for every page now, or raise OSError.
+            # `_fd`, the segment's descriptor, is CPython's own, and has no type in typeshed.
+            os.posix_fallocate(cast("Any", segment)._fd, 0, size)
+        pixels = segment.buf
+        assert pixels is not None  # None only once the segment is closed
+        ctypes.memset((ctypes.c_ubyte * size).from_buffer(pixels), _WHITE, size)
+        yield segment.name, pixels
+    finally:
+        segment.close()
+        segment.unlink()
 
 
 def _bitmap_size(size_pt: tuple[float, float], scale: float, max_pixels: int) -> tuple[int, int]:

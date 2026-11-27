@@ -12,7 +12,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any, NamedTuple, override
 
@@ -209,6 +209,23 @@ class _ReplyUnpickler(pickle.Unpickler):
         return self._slot.remote(*pid)
 
 
+@contextmanager
+def claim(claims: threading.Condition, pick: Callable[[], "Slot | None"]) -> Generator["Slot"]:
+    """The slot that `pick` gives, claimed for this call alone. `pick` is called under `claims`, and again each time
+    a slot is let go, until it gives one."""
+    with claims:
+        while (slot := pick()) is None:
+            claims.wait()
+        slot.claimed = True
+    try:
+        yield slot
+    finally:
+        with claims:
+            slot.claimed = False
+            # All of them: some wait for this slot, others for whichever is free.
+            claims.notify_all()
+
+
 class Slot:
     """One of a document's `workers`: the place that one worker process after another fills, each replacing
     the last when it is lost. It holds the present worker, the objects the caller holds from it, and the calls
@@ -254,27 +271,13 @@ class Slot:
                 self._claims.wait()
         self._resources.close()
 
-    def release(self) -> None:
-        """Let the slot go, for the next call that waits for it, or for any slot."""
-        with self._claims:
-            self.claimed = False
-            # All of them: some wait for this slot, others for whichever is free.
-            self._claims.notify_all()
-
-    @contextmanager
-    def _claim(self) -> Generator[None]:
+    def _claim(self) -> AbstractContextManager["Slot"]:
         """Claim this slot, once no other call has it."""
-        with self._claims:
-            while True:
-                self.check_usable()  # each time round: the document may have been closed while this thread waited
-                if not self.claimed:
-                    break
-                self._claims.wait()
-            self.claimed = True
-        try:
-            yield
-        finally:
-            self.release()
+        return claim(self._claims, self._if_free)
+
+    def _if_free(self) -> "Slot | None":
+        self.check_usable()  # each time asked: the document may have been closed while this thread waited
+        return None if self.claimed else self
 
     def check_usable(self) -> None:
         """Raise unless the slot can be read through: ValueError once it is closed, RuntimeError in a process
@@ -336,31 +339,36 @@ class Slot:
         """A worker with this document open: the one from the last call, or a
         new one if that was lost, has died since, or holds too much to keep."""
         self.check_usable()
-        resources = self._resources
+        self._count_collected()
+        worker = self._resources.worker
+        if worker is not None and self._keeps(worker):
+            return worker
+        self._retire()
+        worker = self._resources.worker = take_worker()
+        try:
+            # A document given as bytes goes apart from the request, and the worker opens what it receives: the
+            # document is never copied, here or there.
+            source = pickle.PickleBuffer(self.source) if isinstance(self.source, bytes) else self.source
+            self._read(worker, None, deadline, "open", source, self.password)
+        except BaseException:
+            # A worker without the document open can answer nothing else.
+            self._retire()
+            raise
+        return worker
+
+    def _count_collected(self) -> None:
+        """Count out the present worker's `Remote`s collected since the last call, and have it told to drop their
+        objects."""
         while self._collected:
             generation, handle = self._collected.popleft()
             if generation == self.generation:
                 self._live_remotes -= 1
                 self._dropped.append(handle)
-        worker = resources.worker
-        if worker is not None:
-            exited = worker.process.poll() is not None
-            recyclable = worker.footprint > self._recycle_bytes and self._live_remotes == 0
-            if exited or recyclable:
-                self._retire()
-                worker = None
-        if worker is None:
-            worker = resources.worker = take_worker()
-            try:
-                # A document given as bytes goes apart from the request, and the worker opens what it receives:
-                # the document is never copied, here or there.
-                source = pickle.PickleBuffer(self.source) if isinstance(self.source, bytes) else self.source
-                self._read(worker, None, deadline, "open", source, self.password)
-            except BaseException:
-                # A worker without the document open can answer nothing else.
-                self._retire()
-                raise
-        return worker
+
+    def _keeps(self, worker: WorkerProcess) -> bool:
+        """Whether the present worker serves the next call: it has not exited, and holds no more than the recycle
+        limit, unless the caller holds objects of its."""
+        return worker.process.poll() is None and (worker.footprint <= self._recycle_bytes or self._live_remotes > 0)
 
     def _retire(self) -> None:
         """End the present worker, if it has not ended, and with it every object the caller holds from it. A slot

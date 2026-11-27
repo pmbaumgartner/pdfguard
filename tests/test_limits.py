@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 
@@ -44,6 +44,31 @@ def daemon(target: Callable[[], object]) -> threading.Thread:
     return thread
 
 
+def failure_of(call: Callable[[], object]) -> pdfguard.PdfError:
+    """The `PdfError` that `call` raises, in a daemon thread that must end within 5 seconds."""
+    failures: list[pdfguard.PdfError] = []
+
+    def run() -> None:
+        try:
+            call()
+        except pdfguard.PdfError as error:
+            failures.append(error)
+
+    thread = daemon(run)
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "the call outlived its time limit"
+    (failure,) = failures
+    return failure
+
+
+@pytest.fixture
+def one_spare() -> Iterator[None]:
+    """A spare worker, kept by `warm(1)` for the test."""
+    pdfguard.warm(1)
+    yield
+    pdfguard.warm(0)
+
+
 def wait_until(condition: Callable[[], bool], seconds: float) -> bool:
     end = time.monotonic() + seconds
     while not condition():
@@ -78,20 +103,17 @@ def test_a_render_stopped_before_it_draws_keeps_nothing(pdf: Pdfs) -> None:
         document.render(1, partial=True)  # stopped while the page loads
 
 
+# A spare replaces the lost worker: starting one within the second's limit is not what is tested, and on a busy
+# machine takes some of it.
+@pytest.mark.usefixtures("one_spare")
 def test_a_page_over_the_time_limit_fails_on_time_and_the_rest_reads(pdf: Pdfs) -> None:
-    # A spare replaces the lost worker: starting one within the second's limit is not what is tested, and on a
-    # busy machine takes some of it.
-    pdfguard.warm(1)
-    try:
-        with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1)) as document:
-            started = time.monotonic()
-            with pytest.raises(pdfguard.TimedOut) as failure:
-                document.render(0)
-            assert time.monotonic() - started < 2
-            assert failure.value.index == 0
-            assert document.text(1) == "After"
-    finally:
-        pdfguard.warm(0)
+    with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1)) as document:
+        started = time.monotonic()
+        with pytest.raises(pdfguard.TimedOut) as failure:
+            document.render(0)
+        assert time.monotonic() - started < 2
+        assert failure.value.index == 0
+        assert document.text(1) == "After"
 
 
 def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
@@ -99,22 +121,10 @@ def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
     make = document.pdfium.PdfDocument
     (worker,) = document.worker_pids
     psutil.Process(worker).suspend()  # it reads no more, and the pipe fills long before the request is sent
-    failures: list[pdfguard.PdfError] = []
-
-    def request() -> None:
-        try:
-            make(bytes(2**24))
-        except pdfguard.PdfError as error:
-            failures.append(error)
-
     # The document is closed only once the request has ended, since closing waits for it.
     started = time.monotonic()
-    thread = daemon(request)
-    thread.join(timeout=5)
-    assert not thread.is_alive(), "the request outlived its time limit"
+    assert isinstance(failure_of(lambda: make(bytes(2**24))), pdfguard.TimedOut)
     assert time.monotonic() - started < 2
-    (failure,) = failures
-    assert isinstance(failure, pdfguard.TimedOut)
     document.close()
 
 
@@ -128,43 +138,19 @@ def test_a_call_after_the_worker_was_idle_fails_on_time(pdf: Pdfs, idle_s: float
     time.sleep(idle_s)
     (worker,) = document.worker_pids
     psutil.Process(worker).suspend()  # it answers nothing: only the time limit can end the call
-    failures: list[pdfguard.PdfError] = []
-
-    def request() -> None:
-        try:
-            document.pdf.get_page_size(0)
-        except pdfguard.PdfError as error:
-            failures.append(error)
-
     # The document is closed only once the call has ended, since closing waits for it.
     started = time.monotonic()
-    thread = daemon(request)
-    thread.join(timeout=5)
-    assert not thread.is_alive(), "the call outlived its time limit"
+    assert isinstance(failure_of(lambda: document.pdf.get_page_size(0)), pdfguard.TimedOut)
     assert time.monotonic() - started < 2
-    (failure,) = failures
-    assert isinstance(failure, pdfguard.TimedOut)
     document.close()
 
 
 def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=60)) as document:
-        failures = []
-
-        def render() -> None:
-            try:
-                document.render(0)
-            except pdfguard.PdfError as error:
-                failures.append(error)
-
         (worker,) = document.worker_pids
-        thread = threading.Thread(target=render)
-        thread.start()
-        time.sleep(1)  # into the render: past the band, among the images
-        os.kill(worker, STOP)
-        thread.join()
-        (failure,) = failures
-        assert isinstance(failure, pdfguard.Crashed)
+        # A second into the render: past the band, among the images.
+        threading.Timer(1, os.kill, (worker, STOP)).start()
+        assert isinstance(failure_of(lambda: document.render(0)), pdfguard.Crashed)
         assert document.text(1) == "After"
 
 
@@ -242,39 +228,34 @@ def test_a_page_waiting_for_a_worker_takes_the_first_one_let_go(pdf: Pdfs) -> No
     document.close()
 
 
+@pytest.mark.usefixtures("one_spare")
 def test_a_document_takes_a_spare_worker(pdf: Pdfs) -> None:
-    pdfguard.warm(1)
-    try:
-        (spare,) = workers()
-        with pdfguard.open(pdf("report")) as document:
-            assert document.worker_pids == (spare,)
-            assert document.text(0) == "Page one of the report"
-        (after,) = workers()  # started in its place
-        assert after != spare
-    finally:
-        pdfguard.warm(0)
+    (spare,) = workers()
+    with pdfguard.open(pdf("report")) as document:
+        assert document.worker_pids == (spare,)
+        assert document.text(0) == "Page one of the report"
+    (after,) = workers()  # started in its place
+    assert after != spare
+    pdfguard.warm(0)
     assert wait_until(lambda: footprint(after) == 0, seconds=1)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
+@pytest.mark.usefixtures("one_spare")
 def test_a_forked_process_leaves_its_parents_spare_workers_alone(pdf: Pdfs) -> None:
-    pdfguard.warm(1)
-    try:
-        (spare,) = workers()
-        child = os.fork()
-        if child == 0:
-            try:
-                with pdfguard.open(pdf("report")) as document:
-                    os._exit(0 if document.worker_pids != (spare,) else 1)
-            finally:
-                os._exit(2)  # failed some other way
-        _, status = os.waitpid(child, 0)
-        assert os.waitstatus_to_exitcode(status) == 0
-        with pdfguard.open(pdf("report")) as document:
-            assert document.worker_pids == (spare,)
-            assert document.text(0) == "Page one of the report"
-    finally:
-        pdfguard.warm(0)
+    (spare,) = workers()
+    child = os.fork()
+    if child == 0:
+        try:
+            with pdfguard.open(pdf("report")) as document:
+                os._exit(0 if document.worker_pids != (spare,) else 1)
+        finally:
+            os._exit(2)  # failed some other way
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    with pdfguard.open(pdf("report")) as document:
+        assert document.worker_pids == (spare,)
+        assert document.text(0) == "Page one of the report"
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
