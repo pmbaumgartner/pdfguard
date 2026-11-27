@@ -25,6 +25,11 @@ ignore = ["RET504"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = [
+    "memory_sampled: runs only where sampling alone holds a worker to memory_mib (macOS, Linux)",
+    "memory_capped: runs only where the OS refuses a worker memory past memory_mib (Windows)",
+]
 
 [dependency-groups]
 dev = [

@@ -1,4 +1,5 @@
 import shutil
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -6,6 +7,15 @@ import pdfs
 import pytest
 
 DATA = Path(__file__).parent / "data"
+# Where pdfguard._cap.MemoryCap has the OS refuse a worker memory past the limit, which sampling then only backs up.
+MEMORY_CAPPED = sys.platform == "win32"
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    if item.get_closest_marker("memory_capped") and not MEMORY_CAPPED:
+        pytest.skip("the OS here does not cap a worker's memory: sampling alone holds it to the limit")
+    if item.get_closest_marker("memory_sampled") and MEMORY_CAPPED:
+        pytest.skip("the OS here caps a worker's memory, and would stop it before sampling could")
 
 
 @pytest.fixture(scope="session")
