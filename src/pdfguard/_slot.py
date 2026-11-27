@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, override
 
 from pdfguard._errors import PdfError, Stale
 from pdfguard._process import WorkerProcess, take_worker
@@ -115,6 +115,7 @@ class Remote:
     def __init__(self, held: _Held) -> None:
         object.__setattr__(self, "_pdfguard", held)
 
+    @override
     def __repr__(self) -> str:
         return f"<{self._pdfguard.type_name} in a pdfguard worker>"
 
@@ -124,6 +125,7 @@ class Remote:
             raise AttributeError(name)
         return _ask(self, "get", name)
 
+    @override
     def __setattr__(self, name: str, value: Any) -> None:
         _ask(self, "set", name, value)
 
@@ -179,6 +181,7 @@ class _Request(pickle.Pickler):
         self.slot = slot
         self.buffers: list[memoryview] = []
 
+    @override
     def persistent_id(self, obj: object) -> int | tuple[str, int] | None:
         if type(obj) is pickle.PickleBuffer:
             self.buffers.append(obj.raw())
@@ -200,6 +203,7 @@ class _Reply(pickle.Unpickler):
         super().__init__(file)
         self.slot = slot
 
+    @override
     def persistent_load(self, pid: tuple[int, str]) -> Remote:
         return self.slot.holds(*pid)
 

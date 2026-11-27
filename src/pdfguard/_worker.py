@@ -34,7 +34,7 @@ import types
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import closing, contextmanager
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any
+from typing import Any, override
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
@@ -199,6 +199,7 @@ class Request(pickle.Unpickler):
         self.objects = objects
         self.buffers = buffers
 
+    @override
     def persistent_load(self, pid: int | tuple[str, int]) -> Any:
         return self.buffers[pid[1]] if isinstance(pid, tuple) else self.objects[pid]
 
@@ -222,6 +223,7 @@ class Reply(pickle.Pickler):
         self.always_held = always_held  # an object to hold here even if it could be copied
         self.held: list[int] = []
 
+    @override
     def persistent_id(self, obj: object) -> tuple[int, str] | None:
         if obj is not self.always_held and not stays(obj):
             return None
@@ -240,6 +242,7 @@ class Bounded(io.BytesIO):
         super().__init__()
         self.limit = limit
 
+    @override
     def write(self, data: Any) -> int:
         if self.tell() + memoryview(data).nbytes > self.limit:
             raise ResultTooLarge(f"the result is over the limit of {self.limit} bytes when copied")
@@ -250,6 +253,7 @@ class ErrorCopy(pickle.Pickler):
     """Pickles an error to be raised in the calling process, which must not need pypdfium2 to unpickle it: no
     part of it can be pypdfium2's, neither its type nor anything it carries."""
 
+    @override
     def persistent_id(self, obj: object) -> None:
         if package(obj) in PDFIUM_PACKAGES:
             raise pickle.PicklingError("pypdfium2's own")
