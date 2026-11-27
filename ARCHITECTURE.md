@@ -15,7 +15,8 @@ src/pdfguard/
 ├── _worker.py      # the worker's main: Server answers requests, Reader opens, draws and reads text
 ├── _wire.py        # what both sides share: the channel type, the fixed handles, bytes per pixel
 ├── _errors.py      # PdfError and its subclasses, which pickle across as themselves
-└── _footprint.py   # a process's memory as the OS charges it (macOS, Linux, Windows)
+├── _footprint.py   # a process's memory as the OS charges it (macOS, Linux, Windows)
+└── _cap.py         # MemoryCap: the OS refusing a worker memory past the limit (a job object on Windows)
 ```
 
 ## The layers
@@ -82,14 +83,23 @@ serve(channel)
 
 ```text
 request(message, deadline, memory_bytes, reply_limit)
+  cap.limit(memory_bytes)
   send message
   every 20 ms until a reply is ready
-    if footprint(pid) > memory_bytes: kill, raise MemoryExceeded
-    if now > deadline:                kill, raise TimedOut
+    if footprint(pid) > memory_bytes or cap.has_refused(): kill, raise MemoryExceeded
+    if now > deadline:                                    kill, raise TimedOut
   receive at most reply_limit bytes
   if the pipe closed or the reply was too long
-    kill, raise Crashed (with the signal or exit status)
+    kill, raise MemoryExceeded if cap.has_refused(), else Crashed (with the signal or exit status)
 ```
+
+On Windows, each worker is in a job object of its own (`MemoryCap`), whose per-process memory limit is
+`memory_mib`. The kernel fails any allocation past it, so sampling can't miss memory allocated and freed between
+two samples. The worker may crash, raise `MemoryError`, or carry on without the memory. PDFium sometimes skips what
+it could not allocate and draws the rest. So the job also posts a message to a completion port, and `has_refused()`
+drains it: whatever the worker did, the call raises `MemoryExceeded`. The limit is set at the first request,
+not when the worker starts, because a spare from `warm()` has no document, and so no limits, yet. On macOS and
+Linux, `MemoryCap` does nothing. An unprivileged process can't give its child a cgroup there.
 
 Every exception that leaves `request` kills the worker first, so a worker never outlives a failed call.
 `Slot._request` then calls `_retire()`, which raises the slot's `generation`, and the next call starts a

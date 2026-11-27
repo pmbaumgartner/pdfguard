@@ -210,6 +210,17 @@ def test_a_reply_before_the_first_sample_is_held_to_the_memory_limit(
         pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=1))
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows holds a worker to the memory limit between samples")
+def test_a_worker_refused_memory_between_samples_fails_its_page_and_the_rest_reads(
+    pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_process, "POLL_S", 60)  # no sample while the page loads
+    with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(memory_mib=256)) as document:
+        with pytest.raises(pdfguard.MemoryExceeded):
+            document.text(1)
+        assert document.text(2) == "After"
+
+
 def test_a_bitmap_that_finds_no_shared_memory_fails_and_the_document_reads_on(
     pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

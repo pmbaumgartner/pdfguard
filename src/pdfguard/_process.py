@@ -16,6 +16,7 @@ import time
 from collections import deque
 from contextlib import suppress
 
+from pdfguard._cap import MemoryCap
 from pdfguard._errors import Crashed, MemoryExceeded, TimedOut
 from pdfguard._footprint import footprint
 from pdfguard._wire import Channel
@@ -53,22 +54,32 @@ class WorkerProcess:
             theirs.close()
         self.channel: Channel = ours
         self.footprint = 0  # bytes, as last sampled
+        try:
+            self.cap = MemoryCap(self.process.pid)
+        except BaseException:
+            ours.close()
+            with self.process:  # which closes its standard input and waits for it
+                self.process.kill()
+            raise
 
     def request(self, message: bytes, deadline: float, memory_bytes: int, reply_limit_bytes: int) -> bytes:
         """The worker's reply to `message`, of at most `reply_limit_bytes`. A
-        worker that runs past `deadline` or holds more than `memory_bytes` is
-        killed, and raises `TimedOut` or `MemoryExceeded`; one that dies, or
-        whose reply is longer, raises `Crashed`. No worker outlives an
-        exception from here."""
+        worker that runs past `deadline`, or holds or is refused more than
+        `memory_bytes`, is killed, and raises `TimedOut` or `MemoryExceeded`;
+        one that dies, or whose reply is longer, raises `Crashed`. No worker
+        outlives an exception from here."""
+        over = f"the worker held more than {memory_bytes // 2**20} MiB"
         try:
             try:
+                self.cap.limit(memory_bytes)
                 self.channel.send_bytes(message)
                 # The limits hold for a reply too, however soon it comes.
                 while True:
                     ready = self.channel.poll(POLL_S)
                     self.footprint = footprint(self.process.pid)
-                    if self.footprint > memory_bytes:
-                        raise MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
+                    # A worker refused memory may go on without it, and answer with less than was asked.
+                    if self.footprint > memory_bytes or self.cap.has_refused():
+                        raise MemoryExceeded(over)
                     if time.monotonic() > deadline:
                         raise TimedOut("no answer within the time limit")
                     if ready:
@@ -80,6 +91,8 @@ class WorkerProcess:
                     status = self.process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     raise Crashed("the worker sent a reply that could not be read") from None
+                if self.cap.has_refused():
+                    raise MemoryExceeded(over) from None  # it died of the memory it was refused
                 if status < 0:
                     raise Crashed(f"the worker was killed by {signal.Signals(-status).name}") from None
                 raise Crashed(f"the worker exited with status {status}") from None
@@ -92,6 +105,7 @@ class WorkerProcess:
         """End the worker now; a second call does nothing. The worker holds nothing that needs a clean exit."""
         self.process.kill()
         self.process.wait()
+        self.cap.close()
         self.channel.close()
         assert self.process.stdin is not None  # a pipe, by the way the process was started
         self.process.stdin.close()

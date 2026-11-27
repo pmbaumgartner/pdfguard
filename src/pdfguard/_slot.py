@@ -36,8 +36,9 @@ class Limits:
 
     `timeout_s` is the longest any one call may take, and `memory_mib` the most
     its worker process may hold; a call that passes either fails, and the
-    worker is replaced. Memory is sampled, so a worker can pass the limit by
-    what it allocates between two samples before it is stopped.
+    worker is replaced. Windows refuses the worker any memory past the limit;
+    elsewhere memory is sampled, so a worker can pass the limit by what it
+    allocates between two samples before it is stopped.
 
     A worker keeps some memory from every page it has read. Between calls, one
     holding more than `recycle_mib` (half of `memory_mib` unless given, and
