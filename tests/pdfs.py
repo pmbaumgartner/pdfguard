@@ -89,23 +89,6 @@ def drawing() -> bytes:
     return pdf.finish()
 
 
-def specks() -> bytes:
-    """One page of 100 points square. Drawn at 72 dpi: a black square over its
-    lower left quarter, and another of 20 pixels, from (60, 70) down to (80, 90),
-    which a form scales up from half a point; a black square of 10 pixels in its
-    top left corner, in a form of the page's size; and three things under a
-    pixel each way, all of them on their own in the page's white: a speck at
-    pixel (70, 29), a speck in that form at pixel (20, 19), and an "x" of 0.3
-    points near pixel (85, 49)."""
-    pdf = Pdf()
-    entries = b"/Type /XObject /Subtype /Form /BBox [%s]"
-    small = pdf.stream(b"0 g 0 0 0.5 0.5 re f", entries % b"0 0 1 1")
-    whole = pdf.stream(b"0 g 0 90 10 10 re f 20.3 80.3 0.4 0.4 re f", entries % b"0 0 100 100")
-    content = b"0 g 0 0 50 50 re f 70.3 70.3 0.4 0.4 re f /W Do q 40 0 0 40 60 10 cm /S Do Q BT /F1 0.3 Tf 85.2 50.2 Td (x) Tj ET"
-    pdf.page(content, HELVETICA + b" /XObject << /S %d 0 R /W %d 0 R >>" % (small, whole), box=(100, 100))
-    return pdf.finish()
-
-
 def form() -> bytes:
     """One page of 200 points square, blank but for a text field over its lower
     left quarter and a square annotation over its upper right quarter, both of

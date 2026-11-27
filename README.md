@@ -42,28 +42,21 @@ array = bitmap.to_numpy()  # height x width, x 3 for "rgb"; needs numpy
 
 ## Pages too costly to draw
 
-A page that passes a limit only while it is drawn can still give a picture, in two ways:
+A page that passes a limit only while it is drawn often draws within it at a smaller size, and otherwise can
+still give part of a picture. `render(index, ..., partial=True)`, when its worker is stopped or dies while
+drawing (`Timeout`, `MemoryExceeded`, `Crashed`), gives back what PDFium had drawn by then, on white, as a
+`Bitmap` as large as the one asked for, whose `complete` is false. It raises as usual when nothing had been
+drawn, as for a page stopped inside the decoding of one large image, and for every other failure.
 
-- `render(index, ..., draft=True)` leaves out every object of the page's content that would cover less than
-  one pixel each way in the bitmap asked for, and draws the rest as usual, annotations and form fields
-  included. A drawing of tens of thousands of tiny paths, such as a floor plan, can then draw in a second
-  where in full it never finishes. Most pages come out the same: of 210 everyday pages, 186 drafts were the
-  full drawing pixel for pixel, and the worst differed in 217 pixels. The page is left as it was for every
-  later call.
-- `render(index, ..., partial=True)`, when its worker is stopped or dies while drawing (`Timeout`,
-  `MemoryExceeded`, `Crashed`), gives back what PDFium had drawn by then, on white, as a `Bitmap` as large as
-  the one asked for, whose `complete` is false. It raises as usual when nothing had been drawn, as for a page
-  stopped inside the decoding of one large image, and for every other failure.
-
-pdfguard does not fall back on these by itself: the default is PDFium's exact picture, and each attempt is a
-call of its own, under the limits. To try them in turn:
+pdfguard does not fall back on these by itself: each attempt is a call of its own, under the limits. To try
+them in turn:
 
 ```python
 try:
     bitmap = document.guard.render(index, long_edge=1024)
 except pdfguard.PdfError:
     # Stopped again, it gives what it had drawn, with bitmap.complete false.
-    bitmap = document.guard.render(index, long_edge=256, draft=True, partial=True)
+    bitmap = document.guard.render(index, long_edge=256, partial=True)
 ```
 
 A page's text needs neither: it reads even where drawing fails.
@@ -187,7 +180,6 @@ On an 8 GB Apple M1:
   drawing and the copy into `bytes` after. A 23 MB bitmap of a simple page takes 6 ms that way and 63 ms as
   `page.render(scale=4).to_pil()`, which copies the image through a pipe. One of 1024 pixels in gray takes
   0.4 ms and 1.7 ms.
-- A draft first walks the page's objects: under a millisecond for most pages, about a second for 240,000.
 - A `Document` waits for its worker without holding the interpreter lock, so documents read in parallel from
   a thread pool, one worker each.
 
@@ -197,7 +189,7 @@ On an 8 GB Apple M1:
   sends back. pdfguard keeps a costly or crashing file from taking your process with it, and does nothing
   against a file made to exploit PDFium.
 - A way to read a page whose content passes the limits just to load. That page is lost, text and picture
-  both. A page that is only too expensive to draw has `draft=True` and `partial=True`.
+  both. A page that is only too expensive to draw may draw smaller, and otherwise has `partial=True`.
 - Usable across `os.fork()`. A document raises `RuntimeError` in a process forked after it was opened,
   and closing it there leaves the parent's worker alone: open the file again in the child.
 

@@ -64,24 +64,6 @@ def test_form_fields_and_annotations_are_drawn(pdf: Pdfs) -> None:
     assert pixel(50, 50) == pixel(150, 150) == 255  # the blank quarters
 
 
-def test_a_draft_leaves_out_what_is_under_a_pixel_and_draws_the_rest(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("specks")) as document:
-        full = document.guard.render(0).to_numpy()
-        draft = document.guard.render(0, draft=True).to_numpy()
-    specks = [(70, 29), (20, 19), (85, 49)]  # the second in a form, the third the tiny text
-    assert all(full[y, x] < 255 and draft[y, x] == 255 for x, y in specks)
-    assert sorted((x, y) for y, x in zip(*(full != draft).nonzero(), strict=True)) == sorted(specks)
-    assert draft[80, 70] == 0  # the half point a form scales up to 20 pixels
-
-
-def test_a_draft_leaves_the_page_whole_for_later_reads(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("specks")) as document:
-        full, text = document.guard.render(0), document.guard.text(0)
-        document.guard.render(0, draft=True)
-        assert document.guard.render(0) == full
-        assert document.guard.text(0) == text == "x"  # the text a draft leaves out
-
-
 def test_a_render_over_the_pixel_limit_comes_back_smaller(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("poster"), limits=pdfguard.Limits(max_pixels=1_000_000)) as document:
         bitmap = document.guard.render(0, dpi=300)  # 40,000 pixels square, if drawn as asked

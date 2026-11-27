@@ -309,18 +309,11 @@ class Guard:
         dpi: float | None = None,
         long_edge: int | None = None,
         color: Color = "gray",
-        draft: bool = False,
         partial: bool = False,
     ) -> Bitmap:
         """The page as a bitmap, at `dpi` pixels per inch or with its longer edge
         `long_edge` pixels; 72 dpi if neither is given. A bitmap that would pass
         `Limits.max_pixels` comes back smaller, in the same shape.
-
-        A `draft` leaves out every object of the page's content that would
-        cover less than one pixel each way in this bitmap, and draws the rest as
-        usual, annotations and form fields included: a page of countless tiny
-        marks can then be drawn within the limits. It leaves the page as it was
-        for every later call.
 
         With `partial`, a render whose worker is stopped or dies (`Timeout`,
         `MemoryExceeded`, `Crashed`) once something is drawn gives what had been
@@ -336,7 +329,7 @@ class Guard:
             raise ValueError(f"color must be one of {sorted(CHANNELS)}")
         index = operator.index(index)
         with self._document._reading() as session:
-            return session.render(index, dpi, long_edge, color, draft, partial)
+            return session.render(index, dpi, long_edge, color, partial)
 
 
 class _Session:
@@ -397,9 +390,7 @@ class _Session:
             worker = self._worker(deadline)
             return self._read(worker, index, deadline, "text", index, self.limits.max_text_chars)
 
-    def render(
-        self, index: int, dpi: float | None, long_edge: int | None, color: Color, draft: bool, partial: bool
-    ) -> Bitmap:
+    def render(self, index: int, dpi: float | None, long_edge: int | None, color: Color, partial: bool) -> Bitmap:
         with self._lock:
             deadline = self._deadline()
             # One worker for both steps: the page is not opened again between them.
@@ -416,7 +407,7 @@ class _Session:
             # The segment holds the last bitmap, and the worker may be stopped before it fills it.
             _whiten(pixels, size)
             try:
-                self._read(worker, index, deadline, "render", index, width, height, color, segment.name, draft)
+                self._read(worker, index, deadline, "render", index, width, height, color, segment.name)
             except (Timeout, MemoryExceeded, Crashed):
                 if not partial:
                     raise
