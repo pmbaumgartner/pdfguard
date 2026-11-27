@@ -111,6 +111,37 @@ def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
     document.close()
 
 
+@pytest.mark.parametrize(
+    "idle_s",
+    [_process.POLL_S * 10, _process.IDLE_S * 1.5],
+    ids=["between-calls", "past-the-watchdogs-idle-time"],
+)
+def test_a_call_after_the_worker_was_idle_fails_on_time(pdf: Pdfs, idle_s: float) -> None:
+    document = pdfguard.open(pdf("report"), limits=pdfguard.Limits(timeout_s=1))
+    time.sleep(idle_s)
+    (worker,) = document.worker_pids
+    psutil.Process(worker).suspend()  # it answers nothing: only the time limit can end the call
+    failures: list[pdfguard.PdfError] = []
+
+    def request() -> None:
+        try:
+            document.pdf.get_page_size(0)
+        except pdfguard.PdfError as error:
+            failures.append(error)
+
+    # A daemon, joined with a timeout: a call that never ends fails the test without holding up the run. The
+    # document is closed only once it has ended, since closing waits for it.
+    thread = threading.Thread(target=request, daemon=True)
+    started = time.monotonic()
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "the call outlived its time limit"
+    assert time.monotonic() - started < 2
+    (failure,) = failures
+    assert isinstance(failure, pdfguard.TimedOut)
+    document.close()
+
+
 def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=60)) as document:
         failures = []
@@ -366,11 +397,28 @@ def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf
         assert document.render(0, dpi=144).width == 200
 
 
+@pytest.mark.parametrize(
+    ("limits", "error"),
+    [
+        ({"timeout_s": 0}, ValueError),
+        ({"memory_mib": 1.5}, TypeError),
+        ({"recycle_mib": 0}, ValueError),
+        ({"memory_mib": 256, "recycle_mib": 256}, ValueError),  # the memory limit would always stop it first
+    ],
+)
+def test_limits_that_cannot_be_held_to_are_refused(limits: dict[str, float], error: type[Exception]) -> None:
+    with pytest.raises(error):
+        pdfguard.Limits(**limits)  # ty: ignore[invalid-argument-type]
+
+
 def test_a_page_with_more_text_than_the_limit_fails(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report"), limits=pdfguard.Limits(max_text_chars=10)) as document:
         with pytest.raises(pdfguard.TextTooLong) as failure:
             document.text(0)
         assert failure.value.index == 0
+    text = "Page one of the report"
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(max_text_chars=len(text))) as document:
+        assert document.text(0) == text  # at the limit, not over it
 
 
 def test_a_document_that_needs_a_password_is_encrypted(encrypted: Path) -> None:

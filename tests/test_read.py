@@ -28,6 +28,7 @@ def test_gray_rows_are_packed_and_top_first(pdf: Pdfs) -> None:
     def pixel(x: int, y: int) -> int:
         return bitmap.data[y * bitmap.width + x]
 
+    assert pixel(0, 0) == 0  # drawn from the top-left corner, not a pixel in
     assert pixel(10, 10) == pixel(10, 40) == 0  # the black half
     assert pixel(75, 40) == 255  # blank, below the red quarter
     assert 0 < pixel(75, 10) < 255  # red, in gray
@@ -64,11 +65,33 @@ def test_form_fields_and_annotations_are_drawn(pdf: Pdfs) -> None:
     assert pixel(50, 50) == pixel(150, 150) == 255  # the blank quarters
 
 
+def test_a_render_at_a_scale_scales_both_edges(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("drawing")) as document:
+        bitmaps = [document.render(0, dpi=144), document.render(0, long_edge=50)]
+    assert [(bitmap.width, bitmap.height) for bitmap in bitmaps] == [(200, 100), (50, 25)]
+
+
 def test_a_render_over_the_pixel_limit_comes_back_smaller(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("poster"), limits=pdfguard.Limits(max_pixels=1_000_000)) as document:
         bitmap = document.render(0, dpi=300)  # 40,000 pixels square, if drawn as asked
     assert (bitmap.width, bitmap.height) == (1000, 1000)
     assert min(bitmap.data) == 0  # and it is the page, not a blank
+
+
+def test_a_render_of_a_thin_page_stays_within_the_pixel_limit(pdf: Pdfs) -> None:
+    # Shrunk to fit, the short edge still rounds up to one pixel, and the long edge gives way for it.
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(max_pixels=100)) as document:
+        document.pdf.new_page(1000, 1)
+        bitmap = document.render(3)
+    assert (bitmap.width, bitmap.height) == (100, 1)
+
+
+def test_a_render_of_no_size_or_an_unknown_color_is_refused(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("drawing")) as document:
+        for arguments in ({"dpi": 0}, {"long_edge": 0}, {"dpi": 72, "long_edge": 100}, {"color": "cmyk"}):
+            with pytest.raises(ValueError):
+                document.render(0, **arguments)  # ty: ignore[invalid-argument-type]
+        assert document.render(0, long_edge=1).width == 1
 
 
 def test_a_page_outside_the_document_is_an_index_error(pdf: Pdfs) -> None:
@@ -81,6 +104,7 @@ def test_a_page_outside_the_document_is_an_index_error(pdf: Pdfs) -> None:
 def test_a_negative_index_counts_from_the_end(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report")) as document:
         assert document.text(-1) == "Page three of the report"
+        assert document.text(-3) == "Page one of the report"
         assert document.render(-1).width == 612
 
 
@@ -91,3 +115,11 @@ def test_a_document_opens_from_its_bytes(pdf: Pdfs) -> None:
         assert document.text(0) == "Page one of the report"
         assert document.worker_pids != first
         assert document.text(2) == "Page three of the report"
+
+
+def test_a_document_that_needs_a_password_opens_with_it_in_every_worker(encrypted: Path) -> None:
+    # Any worker holds more than 1 MiB: the call is read by a new worker, which opens the document again.
+    with pdfguard.open(encrypted, password="secret", limits=pdfguard.Limits(recycle_mib=1)) as document:
+        first = document.worker_pids
+        assert document.text(0) == ""
+        assert document.worker_pids != first

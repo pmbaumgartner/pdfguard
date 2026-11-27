@@ -59,7 +59,12 @@ def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) ->
             pdf_.get_page(1)  # loading the page is what costs
         with pytest.raises(pdfguard.Stale):
             before.get_textpage()
-        assert pdf_[2].get_textpage().get_text_bounded() == "After"
+        after = pdf_[2]
+        assert after.get_textpage().get_text_bounded() == "After"
+        with pytest.raises(pdfguard.MemoryExceeded):
+            pdf_.get_page(1)
+        with pytest.raises(pdfguard.Stale):  # the second worker's, now that a third has replaced it
+            after.get_textpage()
 
 
 def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) -> None:
