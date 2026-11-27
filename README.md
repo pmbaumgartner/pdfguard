@@ -208,6 +208,8 @@ In a container, bitmaps need room in `/dev/shm`, which Docker limits to 64 MB un
 
 ## Development
 
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the parts fit together.
+
 ```sh
 uv run pytest
 uv run ruff format --check && uv run ruff check && uv run ty check
