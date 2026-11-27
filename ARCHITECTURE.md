@@ -58,8 +58,8 @@ Document.text(index)
   read("text", index, max_text_chars)
     _read → _Request pickles ("call", <Reader handle>, "text", args, {})
     _request
-      header = (reply limit, handles the caller has dropped, number of out-of-band buffers)
-      WorkerProcess.request([header + request, *buffers], deadline, memory_mib, reply limit + 1 MiB)
+      header = (reply limit, handles the caller has dropped, sizes of the buffers that follow)
+      WorkerProcess.request([header + request, *chunks of the buffers], deadline, memory_mib, reply limit + 1 MiB)
       _Reply unpickles the reply → returns the value, or raises the error with error.index = index
 ```
 
@@ -77,9 +77,11 @@ serve(channel)
     reply longer than the limit → ResultTooLarge, and the new handles are let go
 ```
 
-A document given as `bytes` goes to each new worker as a `pickle.PickleBuffer`, out of band: it is sent as a
-message of its own, straight from `Slot.source`, and the worker opens the very `bytes` it receives. Neither side
-copies it, and the worker's footprint counts it once.
+A document given as `bytes` goes to each new worker as a `pickle.PickleBuffer`, which `_Request.persistent_id`
+sends after the request, straight from `Slot.source`, in messages of at most `CHUNK` (1 MiB). The worker gathers
+them into one `ctypes` array it allocates up front, and PDFium opens the document in place there. Neither side
+copies it, and the worker's footprint counts it once. (Receiving it as one message would not do: on Python 3.13,
+`Connection.recv_bytes` holds a second copy as it reads, and macOS goes on charging the worker for it.)
 
 ## Holding a request to its limits
 

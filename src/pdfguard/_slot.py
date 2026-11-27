@@ -18,7 +18,7 @@ from typing import Any, NamedTuple
 
 from pdfguard._errors import PdfError, Stale
 from pdfguard._process import WorkerProcess, take_worker
-from pdfguard._wire import READER
+from pdfguard._wire import CHUNK, READER
 
 MIB = 2**20
 STALE = "the object was in a worker that is gone; get it again from the document"
@@ -175,13 +175,18 @@ _METHODS: dict[str, frozenset[str]] = {}
 
 
 class _Request(pickle.Pickler):
-    """Pickles a request: a `Remote` goes in as the worker's handle to its object."""
+    """Pickles a request: a `Remote` goes in as the worker's handle to its object, and a `pickle.PickleBuffer` as
+    the place of its bytes among `buffers`, which are sent after the request."""
 
-    def __init__(self, file: io.BytesIO, slot: "Slot", buffers: list[pickle.PickleBuffer]) -> None:
-        super().__init__(file, protocol=5, buffer_callback=buffers.append)
+    def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
+        super().__init__(file, protocol=5)
         self.slot = slot
+        self.buffers: list[memoryview] = []
 
-    def persistent_id(self, obj: object) -> int | None:
+    def persistent_id(self, obj: object) -> int | tuple[str, int] | None:
+        if type(obj) is pickle.PickleBuffer:
+            self.buffers.append(obj.raw())
+            return "buffer", len(self.buffers) - 1
         if type(obj) is not Remote:
             return None
         held = obj._pdfguard
@@ -357,13 +362,14 @@ class Slot:
         answer raises `ResultTooLarge`. A `PdfError` it raises carries the index."""
         try:
             buffer = io.BytesIO()
-            buffers: list[pickle.PickleBuffer] = []  # sent apart, after the request, each as it is
-            _Request(buffer, self, buffers).dump(request)  # raises Stale for an object of a worker that is gone
-            # The worker reads the header first and apart: the limit, the handles the caller has dropped, and how
-            # many buffers follow.
-            header = pickle.dumps((limit, self._dropped, len(buffers)))
+            pickler = _Request(buffer, self)
+            pickler.dump(request)  # raises Stale for an object of a worker that is gone
+            # The worker reads the header first and apart: the limit, the handles the caller has dropped, and the
+            # size of each buffer that follows the request, in messages of at most CHUNK bytes.
+            header = pickle.dumps((limit, self._dropped, [len(each) for each in pickler.buffers]))
             self._dropped = []
-            messages = [header + buffer.getbuffer(), *(each.raw() for each in buffers)]
+            chunks = (each[start : start + CHUNK] for each in pickler.buffers for start in range(0, len(each), CHUNK))
+            messages = [header + buffer.getbuffer(), *chunks]
             try:
                 # Past the limit, and a MiB for the error that says so, the worker is broken.
                 reply = worker.request(messages, deadline, self.limits.memory_mib * MIB, limit + MIB)

@@ -40,7 +40,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
 from pdfguard._errors import Damaged, Encrypted, ResultTooLarge, TextTooLong
-from pdfguard._wire import BYTES_PER_PIXEL, FIRST, PDF, PDFIUM, READER, Channel
+from pdfguard._wire import BYTES_PER_PIXEL, CHUNK, FIRST, PDF, PDFIUM, READER, Channel
 
 # Annotations are drawn, as viewers show them. The limited image cache drops
 # decoded images while the page is drawn instead of keeping them all until it
@@ -82,8 +82,9 @@ class Reader:
     def __init__(self, objects: dict[int, Any]) -> None:
         self.objects = objects
 
-    def open(self, source: str | bytes, password: str | None) -> None:
-        """Open the document, a file's path or the document itself, to be held under the handle PDF."""
+    def open(self, source: str | ctypes.Array, password: str | None) -> None:
+        """Open the document, a file's path or the document itself, to be held under the handle PDF. PDFium reads
+        the document in place, from the memory it was received into."""
         if isinstance(source, str):
             # pypdfium2's own error for a file it cannot find has no errno, where this one is the usual.
             with open(source, "rb"):
@@ -202,14 +203,25 @@ OPERATIONS: dict[str, Callable[..., Any]] = {
 
 
 class Request(pickle.Unpickler):
-    """Unpickles a request: a handle comes out as the object held under it."""
+    """Unpickles a request: a handle comes out as the object held under it, and a buffer's place as the buffer."""
 
-    def __init__(self, file: io.BytesIO, objects: dict[int, Any], buffers: list[bytes]) -> None:
-        super().__init__(file, buffers=buffers)
+    def __init__(self, file: io.BytesIO, objects: dict[int, Any], buffers: list[ctypes.Array]) -> None:
+        super().__init__(file)
         self.objects = objects
+        self.buffers = buffers
 
-    def persistent_load(self, pid: int) -> Any:
-        return self.objects[pid]
+    def persistent_load(self, pid: int | tuple[str, int]) -> Any:
+        return self.buffers[pid[1]] if isinstance(pid, tuple) else self.objects[pid]
+
+
+def receive(channel: Channel, size: int) -> ctypes.Array:
+    """A buffer of `size` bytes that follows a request, gathered from its messages into memory taken once."""
+    buffer = (ctypes.c_char * size)()
+    with memoryview(buffer) as view:
+        received = 0
+        while received < size:
+            received += channel.recv_bytes_into(view[received : received + CHUNK])
+    return buffer
 
 
 class Reply(pickle.Pickler):
@@ -266,10 +278,10 @@ class Server:
         """The reply to the next request on `channel`. EOFError once the calling process has closed its end."""
         stream = io.BytesIO(channel.recv_bytes())
         # The header comes first and apart, to be read even if the rest cannot be: the most bytes the reply may be,
-        # the handles the calling process has dropped, and how many buffers follow the request, each a message of
-        # its own, which the request unpickles as it is: a document given as bytes is held once, as received.
-        limit, dropped, count = pickle.load(stream)
-        buffers = [channel.recv_bytes() for _ in range(count)]
+        # the handles the calling process has dropped, and the size of each buffer that follows the request, which
+        # the request unpickles as received: a document given as bytes is held once.
+        limit, dropped, sizes = pickle.load(stream)
+        buffers = [receive(channel, size) for size in sizes]
         for handle in dropped:
             self.objects.pop(handle, None)
         try:

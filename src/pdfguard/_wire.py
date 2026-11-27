@@ -16,7 +16,11 @@ PDFIUM = 1  # the pypdfium2 module
 PDF = 2  # the open document, a pypdfium2.PdfDocument
 FIRST = 3  # the lowest handle of an object the calling process came to hold by asking
 
+# The most bytes of a buffer sent apart from a request in one message: the worker gathers the messages into the
+# buffer's own memory, where receiving it whole would have the channel hold a second copy as it reads.
+CHUNK = 2**20
+
 # By color, the bytes of one pixel of a bitmap: the calling process sizes it, and the worker draws into it.
 BYTES_PER_PIXEL = {"gray": 1, "rgb": 3}
 
-__all__ = ["BYTES_PER_PIXEL", "FIRST", "PDF", "PDFIUM", "READER", "Channel"]
+__all__ = ["BYTES_PER_PIXEL", "CHUNK", "FIRST", "PDF", "PDFIUM", "READER", "Channel"]
