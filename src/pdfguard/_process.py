@@ -22,10 +22,10 @@ from pdfguard._errors import Crashed, MemoryExceeded, TimedOut, WorkerLost
 from pdfguard._footprint import footprint
 from pdfguard._wire import Channel
 
-POLL_S = 0.02  # between the watchdog's looks at a busy worker's memory and deadline
+_POLL_S = 0.02  # between the watchdog's looks at a busy worker's memory and deadline
 # How long a worker's watchdog thread outlasts its last request. A process with no thread of pdfguard's running
 # forks without Python's warning about threads, as one holding only spares or idle documents then does.
-IDLE_S = 1.0
+_IDLE_S = 1.0
 
 
 class WorkerProcess:
@@ -59,7 +59,7 @@ class WorkerProcess:
         self.channel: Channel = ours
         self.footprint = 0  # bytes, as last sampled
         try:
-            self.cap = MemoryCap(self.process.pid)
+            self._cap = MemoryCap(self.process.pid)
         except BaseException:
             ours.close()
             with self.process:  # which closes its standard input and waits for it
@@ -84,7 +84,7 @@ class WorkerProcess:
         over = f"the worker held more than {memory_bytes // 2**20} MiB"
         try:
             try:
-                self.cap.limit(memory_bytes)
+                self._cap.limit(memory_bytes)
                 with self._watch:
                     self._watched_limits = deadline, memory_bytes
                     if self._watchdog_running:
@@ -104,7 +104,7 @@ class WorkerProcess:
                     status = self.process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     raise Crashed("the worker sent a reply that could not be read") from None
-                if self.cap.has_refused():
+                if self._cap.has_refused():
                     raise MemoryExceeded(over) from None  # it died of the memory it was refused
                 if status < 0:
                     raise Crashed(f"the worker was killed by {signal.Signals(-status).name}") from None
@@ -128,7 +128,7 @@ class WorkerProcess:
         """The limit the worker has passed, if any, as the error it raises."""
         self.footprint = footprint(self.process.pid)
         # A worker refused memory may go on without it, and answer with less than was asked.
-        if self.footprint > memory_bytes or self.cap.has_refused():
+        if self.footprint > memory_bytes or self._cap.has_refused():
             return MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
         if time.monotonic() > deadline:
             return TimedOut("no answer within the time limit")
@@ -136,16 +136,16 @@ class WorkerProcess:
 
     def _watchdog(self) -> None:
         """Kill the worker once it passes a limit of the request under watch, until the worker is ended or no
-        request has come for `IDLE_S`."""
+        request has come for `_IDLE_S`."""
         with self._watch:
             while not self._ended:
                 if self._watched_limits is None:
-                    if not self._watch.wait_for(lambda: self._watched_limits is not None or self._ended, IDLE_S):
+                    if not self._watch.wait_for(lambda: self._watched_limits is not None or self._ended, _IDLE_S):
                         break
                     continue
                 lost = self._passed(*self._watched_limits)
                 if lost is None:
-                    self._watch.wait(POLL_S)
+                    self._watch.wait(_POLL_S)
                     continue
                 self._watched_limits, self._kill_reason = None, lost
                 self.process.kill()
@@ -160,7 +160,7 @@ class WorkerProcess:
             self.process.kill()
             self.process.wait()
         finally:
-            self.cap.close()
+            self._cap.close()
             self.channel.close()
             assert self.process.stdin is not None  # a pipe, by the way the process was started
             self.process.stdin.close()

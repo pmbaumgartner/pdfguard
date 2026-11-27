@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 
 type Color = Literal["gray", "rgb"]
 
-WHITE = 0xFF  # every byte of a white pixel, in either color: there is no alpha
-PIL_MODES = {"gray": "L", "rgb": "RGB"}
+_WHITE = 0xFF  # every byte of a white pixel, in either color: there is no alpha
+_PIL_MODES = {"gray": "L", "rgb": "RGB"}
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,7 @@ class Bitmap:
         """The bitmap as a Pillow image, in mode "L" or "RGB"."""
         from PIL import Image
 
-        return Image.frombytes(PIL_MODES[self.color], (self.width, self.height), self.data)
+        return Image.frombytes(_PIL_MODES[self.color], (self.width, self.height), self.data)
 
     def to_numpy(self) -> "numpy.ndarray":
         """The bitmap as a numpy array of `height` rows of `width` pixels, each of
@@ -199,7 +199,7 @@ class Document:
                         raise
                     # The worker is gone, and what it drew stays.
                     drawn = bytes(pixels[:size])
-                    if drawn.count(WHITE) == size:
+                    if drawn.count(_WHITE) == size:
                         raise
                     return Bitmap(width, height, color, drawn, complete=False)
                 return Bitmap(width, height, color, bytes(pixels[:size]))
@@ -260,7 +260,7 @@ class Document:
 
 
 def _whiten(pixels: memoryview, size: int) -> None:
-    ctypes.memset((ctypes.c_ubyte * size).from_buffer(pixels), WHITE, size)
+    ctypes.memset((ctypes.c_ubyte * size).from_buffer(pixels), _WHITE, size)
 
 
 def _bitmap_size(size_pt: tuple[float, float], scale: float, max_pixels: int) -> tuple[int, int]:

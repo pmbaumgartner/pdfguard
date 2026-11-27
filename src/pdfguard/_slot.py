@@ -20,8 +20,8 @@ from pdfguard._errors import PdfError, Stale
 from pdfguard._process import WorkerProcess, take_worker
 from pdfguard._wire import CHUNK, READER
 
-MIB = 2**20
-STALE = "the object was in a worker that is gone; get it again from the document"
+_MIB = 2**20
+_STALE = "the object was in a worker that is gone; get it again from the document"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -179,7 +179,7 @@ class _RequestPickler(pickle.Pickler):
 
     def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
         super().__init__(file, protocol=5)
-        self.slot = slot
+        self._slot = slot
         self.buffers: list[memoryview] = []
 
     @override
@@ -190,10 +190,10 @@ class _RequestPickler(pickle.Pickler):
         if type(obj) is not Remote:
             return None
         location = obj._pdfguard
-        if location.slot is not self.slot:
+        if location.slot is not self._slot:
             raise ValueError("the object belongs to another document")
-        if location.generation is not None and location.generation != self.slot.generation:
-            raise Stale(STALE)
+        if location.generation is not None and location.generation != self._slot.generation:
+            raise Stale(_STALE)
         return location.handle
 
 
@@ -202,11 +202,11 @@ class _ReplyUnpickler(pickle.Unpickler):
 
     def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
         super().__init__(file)
-        self.slot = slot
+        self._slot = slot
 
     @override
     def persistent_load(self, pid: tuple[int, str]) -> Remote:
-        return self.slot.remote(*pid)
+        return self._slot.remote(*pid)
 
 
 class Slot:
@@ -220,11 +220,11 @@ class Slot:
         self.password = password
         self.limits = limits
         recycle = limits.recycle_mib
-        self._recycle_bytes = (limits.memory_mib // 2 if recycle is None else recycle) * MIB
+        self._recycle_bytes = (limits.memory_mib // 2 if recycle is None else recycle) * _MIB
         # The most bytes a reply may be: to a call on pypdfium2's API, the result limit; to one on pdfguard's own
         # reader, enough for a page's text, which is bounded by its own limit at 4 bytes a character at most.
-        self._pdf_reply_limit = limits.max_result_mib * MIB
-        self._reader_reply_limit = 4 * limits.max_text_chars + MIB
+        self._pdf_reply_limit = limits.max_result_mib * _MIB
+        self._reader_reply_limit = 4 * limits.max_text_chars + _MIB
         self._claims = claims
         self.claimed = False
         self._resources = _Resources()
@@ -329,7 +329,7 @@ class Slot:
 
     def _read(self, worker: WorkerProcess, index: int | None, deadline: float, method: str, *arguments: Any) -> Any:
         """What pdfguard's own reader in `worker` gives for the page."""
-        reader = self.fixed_remote(READER, "pdfguard._worker.Reader")
+        reader = self.fixed_remote(READER, "pdfguard._worker._Reader")
         return self._request(worker, index, deadline, ("call", reader, method, arguments, {}), self._reader_reply_limit)
 
     def _ready_worker(self, deadline: float) -> WorkerProcess:
@@ -391,7 +391,7 @@ class Slot:
             messages = [header + buffer.getbuffer(), *chunks]
             try:
                 # The read limit: past the reply limit, and a MiB for the error that says so, the worker is broken.
-                reply = worker.request(messages, deadline, self.limits.memory_mib * MIB, reply_limit + MIB)
+                reply = worker.request(messages, deadline, self.limits.memory_mib * _MIB, reply_limit + _MIB)
             except BaseException:
                 self._retire()  # request() has ended it
                 raise

@@ -120,7 +120,7 @@ def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
 
 @pytest.mark.parametrize(
     "idle_s",
-    [_process.POLL_S * 10, _process.IDLE_S * 1.5],
+    [_process._POLL_S * 10, _process._IDLE_S * 1.5],
     ids=["between-calls", "past-the-watchdogs-idle-time"],
 )
 def test_a_call_after_the_worker_was_idle_fails_on_time(pdf: Pdfs, idle_s: float) -> None:
@@ -332,7 +332,7 @@ def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
 def test_a_reply_before_the_first_sample_is_held_to_the_memory_limit(
     pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_process, "POLL_S", 60)  # every reply comes before the first sample
+    monkeypatch.setattr(_process, "_POLL_S", 60)  # every reply comes before the first sample
     # Any worker holds more than 1 MiB.
     with pytest.raises(pdfguard.MemoryExceeded):
         pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=1))

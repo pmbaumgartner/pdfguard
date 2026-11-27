@@ -12,12 +12,29 @@ src/pdfguard/
 ├── _document.py    # Document and Bitmap: what the caller holds
 ├── _slot.py        # Limits; Slot, one per worker a document may run, refilled when its worker is lost; Remote
 ├── _process.py     # WorkerProcess (start, request, kill), the spare workers that warm() keeps
-├── _worker.py      # the worker's main: Server answers requests, Reader opens, draws and reads text
+├── _worker.py      # the worker's main: _Server answers requests, _Reader opens, draws and reads text
 ├── _wire.py        # what both sides share: the channel type, the fixed handles, bytes per pixel
 ├── _errors.py      # PdfError and its subclasses, which pickle across as themselves
 ├── _footprint.py   # a process's memory as the OS charges it (macOS, Linux, Windows)
 └── _cap.py         # MemoryCap: the OS refusing a worker memory past the limit (a job object on Windows)
 ```
+
+## Naming
+
+The public API is `__all__` in `__init__.py`, and nothing else. Every other module's name starts with an
+underscore. Inside those modules, a leading underscore says how far a name reaches, so that a name with one can be
+changed by reading only its module or its class:
+
+- A module-level name (a function, class, constant or global) starts with an underscore if no other module in
+  the package uses it. Only the package's own code counts: `tests/` and `scripts/` may use underscored names.
+- A method or attribute of an internal class starts with an underscore if nothing outside its class uses it. A
+  method the calling process calls by name in the worker, such as `_Reader.text`, is used outside.
+- On a public class, everything that is not part of the documented API starts with an underscore, even what other
+  modules use, such as `Remote._pdfguard`.
+- Names that Python or a base class fixes, such as dunders and `persistent_id`, stay as they are.
+
+A name that gains a use outside its module or class loses its underscore, and one that loses its last such use
+gains one.
 
 ## The layers
 
@@ -29,12 +46,12 @@ flowchart LR
         Slot --> WorkerProcess
     end
     subgraph worker["worker process"]
-        Server --> Reader
-        Server --> objects["objects kept by handle<br/>pypdfium2 module, PdfDocument, pages, ..."]
+        server["_Server"] --> reader["_Reader"]
+        server --> objects["objects kept by handle<br/>pypdfium2 module, PdfDocument, pages, ..."]
     end
-    WorkerProcess <-->|"pipe: pickled request / reply"| Server
+    WorkerProcess <-->|"pipe: pickled request / reply"| server
     Document -.->|"bitmap pixels"| shm[("shared memory segment")]
-    Reader -.->|"draws into"| shm
+    reader -.->|"draws into"| shm
 ```
 
 - **Document** claims a Slot that no other call has, checks arguments and works out sizes for a bitmap. It holds no
@@ -43,7 +60,7 @@ flowchart LR
   also tracks which objects the caller holds from the present worker.
 - **WorkerProcess** sends one request and waits for the reply, while its watchdog kills the worker if the worker
   passes a limit. A worker that dies fails the request too.
-- **Server** (in the worker) turns a request into an operation on a kept object and pickles what comes of it.
+- **_Server** (in the worker) turns a request into an operation on a kept object and pickles what comes of it.
 
 ## One call, end to end
 
@@ -57,10 +74,10 @@ Document.text(index)
       take_worker()                       # a spare from warm(), or a new WorkerProcess
       _read("open", source, password)     # a new worker opens the document first, under the same deadline
   read("text", index, max_text_chars)     # read is what Slot.reading yields: _read, bound to this worker and deadline
-    _read → _RequestPickler pickles ("call", <Reader handle>, "text", args, {})
+    _read → _RequestPickler pickles ("call", <_Reader handle>, "text", args, {})
     _request
       header = (reply limit, handles the caller has dropped, sizes of the buffers that follow)
-                                          # reply limit: 4 × max_text_chars + 1 MiB for the Reader, max_result_mib for pdf
+                                          # reply limit: 4 × max_text_chars + 1 MiB for the reader, max_result_mib for pdf
       WorkerProcess.request([header + request, *chunks of the buffers], deadline, memory_mib, read limit)
                                           # read limit: reply limit + 1 MiB
       _ReplyUnpickler unpickles the reply → returns the value, or raises the error with error.index = index
@@ -69,14 +86,14 @@ Document.text(index)
 In the worker:
 
 ```text
-serve(channel)
-  find_fonts()                            # only if no request is waiting yet, which is usually a spare from warm()
-  loop: Server.answer(channel)
+_serve(channel)
+  _find_fonts()                           # only if no request is waiting yet, which is usually a spare from warm()
+  loop: _Server.answer(channel)
     read the header: receive the buffers that follow, delete the dropped handles
-    RequestUnpickler unpickles (op, *arguments)
+    _RequestUnpickler unpickles (op, *arguments)
                                           # a handle comes out as the object it names
-    OPERATIONS[op](*arguments)            # get, set, call, len, iter, getitem, ...
-    result_reply(result)                  # pickle it; objects that must stay become new handles
+    _OPERATIONS[op](*arguments)           # get, set, call, len, iter, getitem, ...
+    _result_reply(result)                 # pickle it; objects that must stay become new handles
     PdfiumError → Damaged
     reply longer than the limit → ResultTooLarge, and the new handles are let go
 ```
@@ -99,22 +116,22 @@ reply, is stopped on time too:
 
 ```text
 request(messages, deadline, memory_bytes, read_limit)
-  cap.limit(memory_bytes)
+  _cap.limit(memory_bytes)
   watch (deadline, memory_bytes)          # starts the watchdog thread if it is not running
   send messages, then receive at most read_limit bytes, blocking
   unwatch: the limit the watchdog found passed, or one passed by now → raise it
   if the pipe closed or the reply was too long
-    raise MemoryExceeded if cap.has_refused(), else Crashed (with the signal or exit status)
+    raise MemoryExceeded if _cap.has_refused(), else Crashed (with the signal or exit status)
   any exception: kill
 
 _watchdog, every 20 ms while a request is watched
-  if footprint(pid) > memory_bytes or cap.has_refused(): record MemoryExceeded, kill
+  if footprint(pid) > memory_bytes or _cap.has_refused(): record MemoryExceeded, kill
   if now > deadline:                                    record TimedOut, kill
                                           # the killed worker closes the pipe, which ends a blocked send or receive
 ```
 
 The last look, at `unwatch`, is what holds a reply that comes before the first sample to the limits. The
-watchdog thread ends with its worker, or once no request has come for a second (`IDLE_S`), so that a process
+watchdog thread ends with its worker, or once no request has come for a second (`_IDLE_S`), so that a process
 holding only spares or idle documents has no thread of pdfguard's when it forks.
 
 The deadline starts once the call has claimed its Slot. Time spent waiting for another thread's call on the same
@@ -147,23 +164,23 @@ Three other limits are enforced by size, not by stopping the worker:
 | Limit            | Where it is checked                                                                                  |
 | ---------------- | ---------------------------------------------------------------------------------------------------- |
 | `max_result_mib` | A call through `pdf` or `pdfium` sends it as the reply limit. The worker stops pickling past it.     |
-| `max_text_chars` | `Reader.text` counts characters before it extracts any.                                              |
+| `max_text_chars` | `_Reader.text` counts characters before it extracts any.                                             |
 | `max_pixels`     | `_bitmap_size()` in the calling process scales the bitmap down before asking.                        |
 
-`text` and `render` go to pdfguard's own Reader, whose replies are bounded by `max_text_chars` instead:
+`text` and `render` go to pdfguard's own reader, whose replies are bounded by `max_text_chars` instead:
 their reply limit is 4 bytes a character plus 1 MiB. Whichever the limit, the calling process reads at most 1 MiB
 past it, its read limit (room for the `ResultTooLarge` error). A worker that sends more than that is treated as
 broken (`Crashed`).
 
 ## Bitmaps through shared memory
 
-A render is two requests to the Reader while the call has claimed the Slot, under one deadline. No other call on
+A render is two requests to the reader while the call has claimed the Slot, under one deadline. No other call on
 the Slot, such as one through `pdf` that resizes or deletes the page, can come between them:
 
 ```mermaid
 sequenceDiagram
     participant D as Document.render
-    participant W as worker (Reader)
+    participant W as worker (_Reader)
     D->>W: page_size(index)
     W-->>D: (width_pt, height_pt), from the page dictionary
     D->>D: _bitmap_size(): scale, then fit max_pixels
@@ -192,13 +209,13 @@ The worker keeps its objects in a dict keyed by integer handle. Three handles ar
 same object in every worker, so the caller's Remotes for them survive a worker being replaced:
 
 ```text
-READER = 0   pdfguard's Reader
+READER = 0   pdfguard's _Reader
 PDFIUM = 1   the pypdfium2 module          → document.pdfium
 PDF    = 2   the open PdfDocument          → document.pdf
 FIRST  = 3+  anything else a reply handed out, kept by that worker only
 ```
 
-When the worker pickles a reply, `ReplyPickler.persistent_id` keeps some objects in the worker instead of copying
+When the worker pickles a reply, `_ReplyPickler.persistent_id` keeps some objects in the worker instead of copying
 them: modules, generators, bound methods, and anything from `pypdfium2` or `ctypes`. Each becomes a
 `(handle, type name)`. If the whole result cannot be pickled, the worker keeps all of it. In the calling process,
 `_ReplyUnpickler.persistent_load` turns each handle into a `Remote`:
@@ -278,7 +295,7 @@ through it finds the document closed.
   `Slot._request` sets `error.index` to the page the call was for.
 - A `PdfiumError` becomes `Damaged`. Any other pypdfium2 exception, any exception that carries a pypdfium2 object
   or class, and any exception that cannot be pickled, becomes a `RuntimeError` with its type name in the message,
-  because unpickling it would import pypdfium2 in the caller. `ErrorPickler.persistent_id` refuses anything of
+  because unpickling it would import pypdfium2 in the caller. `_ErrorPickler.persistent_id` refuses anything of
   pypdfium2's as the error is pickled.
 - Other exceptions (`ValueError`, `IndexError`, `ctypes.ArgumentError`, ...) are raised again as they are.
 - A `BaseException` that is not an `Exception` ends the worker, and the caller sees `Crashed`.
