@@ -7,15 +7,25 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
+import psutil
 import pytest
 
 import pdfguard
-from pdfguard import _guard
+from pdfguard import _guard, _process
 from pdfguard._footprint import footprint
 
 Pdfs = Callable[[str], Path]
+# Killed, not segfaulted: a SIGSEGV would have macOS file a crash report for each run.
+# Windows has no SIGKILL, and ends the process for any signal it is given.
+STOP = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
+
+
+def workers() -> set[int]:
+    """The process IDs of the pdfguard workers this process has running."""
+    return {child.pid for child in psutil.Process().children() if "pdfguard._worker" in child.cmdline()}
 
 
 def wait_until(condition: Callable[[], bool], seconds: float) -> bool:
@@ -90,18 +100,100 @@ def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> N
         thread = threading.Thread(target=render)
         thread.start()
         time.sleep(1)  # into the render: past the band, among the images
-        # Killed, not segfaulted: a SIGSEGV would have macOS file a crash report for each run.
-        # Windows has no SIGKILL, and ends the process for any signal it is given.
-        stop = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
-        os.kill(worker, stop)
+        os.kill(worker, STOP)
         thread.join()
         (failure,) = failures
         assert isinstance(failure, pdfguard.Crashed)
         # Windows has no signals: os.kill ends the process with the signal's number as its exit status.
-        assert (f"exited with status {int(stop)}" if sys.platform == "win32" else "SIGKILL") in str(failure)
+        assert (f"exited with status {int(STOP)}" if sys.platform == "win32" else "SIGKILL") in str(failure)
         assert failure.partial is not None
         assert failure.partial.data[10 * 612 + 300] == 0  # the band, drawn before the worker died
         assert document.guard.text(1) == "After"
+
+
+def test_a_document_with_two_workers_reads_a_page_while_another_is_drawn(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=60), workers=2) as document:
+
+        def render() -> None:
+            with suppress(pdfguard.PdfError):  # its worker is killed below
+                document.guard.render(0)
+
+        thread = threading.Thread(target=render)
+        thread.start()
+        time.sleep(0.3)  # into the render, which takes seconds
+        assert document.guard.text(1) == "After"
+        assert thread.is_alive()  # read beside the render, not after it
+        first = document.worker_pid
+        assert first is not None
+        (second,) = workers() - {first}
+        os.kill(first, STOP)
+        thread.join()
+    assert wait_until(lambda: footprint(second) == 0, seconds=1)  # closing the document ends every worker
+
+
+def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(pdf: Pdfs) -> None:
+    document = pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1), workers=2)
+    closed: list[ValueError] = []
+
+    def render() -> None:
+        with suppress(pdfguard.PdfError):  # past the time limit
+            document.guard.render(0)
+
+    def text() -> None:
+        try:
+            document.guard.text(1)
+        except ValueError as error:
+            closed.append(error)
+
+    # Daemons: a thread that never returns fails the test without holding up the end of the run.
+    renders = [threading.Thread(target=render, daemon=True) for _ in range(2)]
+    texts = [threading.Thread(target=text, daemon=True) for _ in range(4)]
+    for thread in renders:
+        thread.start()
+    time.sleep(0.3)  # both workers drawing, which takes seconds
+    for thread in texts:
+        thread.start()
+    time.sleep(0.2)  # every text waiting for a worker
+    document.close()
+    for thread in renders + texts:
+        thread.join(timeout=5)
+    assert not any(thread.is_alive() for thread in renders + texts)
+    assert len(closed) == len(texts)
+
+
+def test_a_document_takes_a_worker_started_ahead(pdf: Pdfs) -> None:
+    pdfguard.warm(1)
+    try:
+        (ahead,) = workers()
+        with pdfguard.open(pdf("report")) as document:
+            assert document.worker_pid == ahead
+            assert document.guard.text(0) == "Page one of the report"
+        (after,) = workers()  # started in its place
+        assert after != ahead
+    finally:
+        pdfguard.warm(0)
+    assert wait_until(lambda: footprint(after) == 0, seconds=1)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
+def test_a_forked_process_leaves_its_parents_idle_workers_alone(pdf: Pdfs) -> None:
+    pdfguard.warm(1)
+    try:
+        (ahead,) = workers()
+        child = os.fork()
+        if child == 0:
+            try:
+                with pdfguard.open(pdf("report")) as document:
+                    os._exit(0 if document.worker_pid != ahead else 1)
+            finally:
+                os._exit(2)  # failed some other way
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        with pdfguard.open(pdf("report")) as document:
+            assert document.worker_pid == ahead
+            assert document.guard.text(0) == "Page one of the report"
+    finally:
+        pdfguard.warm(0)
 
 
 def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
@@ -124,7 +216,7 @@ def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
 def test_a_reply_before_the_first_sample_is_held_to_the_memory_limit(
     pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_guard, "POLL_S", 60)  # every reply comes before the first sample
+    monkeypatch.setattr(_process, "POLL_S", 60)  # every reply comes before the first sample
     # Any worker holds more than 1 MiB.
     with pytest.raises(pdfguard.MemoryExceeded):
         pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=1))

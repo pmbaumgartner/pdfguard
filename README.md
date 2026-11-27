@@ -2,9 +2,9 @@
 
 Read PDFs with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) without letting one take your process down.
 
-pdfguard runs PDFium in a worker process, one for each document, under a time limit and a memory
-limit. A page that hangs, runs out of memory or crashes PDFium raises an exception instead of taking your
-process with it, and the rest of the document stays readable.
+pdfguard runs PDFium in worker processes, one for each document unless you open it with more, each under a
+time limit and a memory limit. A page that hangs, runs out of memory or crashes PDFium raises an exception
+instead of taking your process with it, and the rest of the document stays readable.
 
 pdfguard's own two methods, for page text and page bitmaps, are in `document.guard`, and the
 rest of pypdfium2 is in `document.pdf`, as it is, running in the worker. It runs on macOS, Linux and Windows
@@ -69,6 +69,29 @@ except pdfguard.PdfError as first:
 ```
 
 A page's text needs neither: it reads even where drawing fails.
+
+## Many small documents, or a few long ones
+
+Two options, for the two cases. Neither changes what a call gives back.
+
+`pdfguard.warm(2)` keeps two workers started and idle. A document takes one when it is opened, or when it
+replaces a worker it lost, and another is started in its place. Opening then takes about 6 ms, where starting
+a worker takes about 65. An idle worker also has PDFium find the system's fonts, which the first page with
+text otherwise waits about 15 ms for. This is the same work, done ahead on a processor that would otherwise be
+idle: it speeds up a loop that reads one document after another, and does little for a pool of threads that
+already keeps every processor busy. Each idle worker holds about 20 MiB, and `pdfguard.warm(0)` ends them.
+
+`pdfguard.open(path, workers=4)` lets four threads read one document at once:
+
+```python
+with pdfguard.open("long.pdf", workers=4) as document, ThreadPoolExecutor(4) as pool:
+    bitmaps = list(pool.map(document.guard.render, range(len(document))))
+```
+
+The other workers start when they are first needed. Each opens the file itself and has the limits to itself,
+so four workers may hold four times `memory_mib`. `document.pdf` is the first worker's alone: the others read
+the file as it is on disk, without what you changed through `pdf`. With one thread reading at a time every
+call goes to the first worker, and nothing differs from `workers=1`.
 
 ## The rest of pypdfium2
 
@@ -155,8 +178,12 @@ process as it was in the worker.
 
 On an 8 GB Apple M1:
 
-- Opening a document starts a worker, which takes about 140 ms. For many small documents this is most of the
-  time spent; for long ones it disappears.
+- Opening a document starts a worker, which takes about 65 ms. For many small documents this is most of the
+  time spent; for long ones it disappears. With `pdfguard.warm`, a loop that opens a one-page document, reads
+  its text and closes it took 46, 37 and 32 ms a document with 1, 2 and 4 workers kept ready, and 82 ms with
+  none. From four threads it took 28 ms with 4 kept ready and 33 ms with none.
+- A 350-page document read from four threads was drawn in 1.13 s with one worker, 0.64 s with two and 0.53 s
+  with four, and its text read in 0.25, 0.16 and 0.10 s.
 - A call adds about 0.06 ms, on either API. A page's text is one call through `document.guard.text`
   and three through pypdfium2's API.
 - `document.guard.render` draws into shared memory, so a bitmap's size adds only a fill with white before

@@ -1,8 +1,9 @@
 """Read PDFs with pypdfium2 without letting one take the calling process down.
 
-PDFium runs in a worker process, one for each open document, under a time limit
-and a memory limit. A document or page that cannot be read within them raises a
-`PdfError`; the document's other pages stay readable.
+PDFium runs in worker processes, one for each open document unless it is opened
+with more (`workers=`), each under a time limit and a memory limit. A document
+or page that cannot be read within them raises a `PdfError`; the document's
+other pages stay readable.
 
     import pdfguard
 
@@ -33,6 +34,7 @@ from pdfguard._guard import (
     TextTooLong,
     Timeout,
 )
+from pdfguard._process import warm
 
 open = Document
 
@@ -52,4 +54,5 @@ __all__ = [
     "TextTooLong",
     "Timeout",
     "open",
+    "warm",
 ]

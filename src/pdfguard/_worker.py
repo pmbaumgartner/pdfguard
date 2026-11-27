@@ -1,10 +1,10 @@
 """The worker process: the only place PDFium runs.
 
-The calling process starts it as `python -m pdfguard._worker CHANNEL LIMIT`.
-CHANNEL is an inherited file descriptor, or on Windows a handle, and carries
-one request at a time and its reply, both pickled. LIMIT is the most bytes a
-reply to a call on pypdfium2's API may be. The standard input is a pipe that
-carries nothing, and whose end says the calling process is gone.
+The calling process starts it as `python -m pdfguard._worker CHANNEL`, perhaps
+before it has a document for it. CHANNEL is an inherited file descriptor, or on
+Windows a handle, and carries one request at a time and its reply, both
+pickled. The standard input is a pipe that carries nothing, and whose end says
+the calling process is gone.
 
 A request acts on an object held here: it reads or sets an attribute of it,
 calls it, or calls one of its methods. What comes of that is copied into the
@@ -40,7 +40,6 @@ import pypdfium2.raw as raw
 
 from pdfguard._wire import FIRST, PDF, PDFIUM, READER, Channel
 
-WHITE = 0xFFFFFFFF
 # Annotations are drawn, as viewers show them. The limited image cache drops
 # decoded images while the page is drawn instead of keeping them all until it
 # closes: a page of 400 images peaked at 304 MiB with it and 698 MiB without.
@@ -88,9 +87,12 @@ class Reader:
 
     def __init__(self, objects: dict[int, Any]) -> None:
         self.objects = objects
+        self.result_limit = 0  # the most bytes a reply to a call on pypdfium2's API may be
 
-    def open(self, path: str, password: str | None) -> None:
-        """Open the document, to be held under the handle PDF."""
+    def open(self, path: str, password: str | None, result_limit: int) -> None:
+        """Open the document, to be held under the handle PDF, for a calling process that takes
+        replies of up to `result_limit` bytes from pypdfium2's API."""
+        self.result_limit = result_limit
         try:
             document = pdfium.PdfDocument(path, password=password)
         except OSError as error:
@@ -125,8 +127,9 @@ class Reader:
         return self.check(index).get_page_size(index)
 
     def render(self, index: int, width: int, height: int, color: str, segment: str, draft: bool) -> None:
-        """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels.
-        A draft leaves out every object of the page that would cover less than a pixel each way."""
+        """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels,
+        over the white the calling process has filled them with. A draft leaves out every object of the page that
+        would cover less than a pixel each way."""
         bitmap_format, channels, color_flags = FORMATS[color]
         # The page is loaded for this call alone, so what a draft leaves out is left out of nothing else.
         with closing(self.check(index)[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
@@ -138,7 +141,6 @@ class Reader:
                 raise Failure("damaged", f"PDFium made no {width}x{height} bitmap")
             try:
                 flags = RENDER_FLAGS | color_flags
-                raw.FPDFBitmap_FillRect(bitmap, 0, 0, width, height, WHITE)
                 raw.FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, flags)
                 # FPDF_ANNOT leaves form fields out: the form environment draws them, over the page.
                 if page.formenv:
@@ -258,11 +260,10 @@ class Reply(pickle.Pickler):
 class Server:
     """The objects the calling process holds handles to, and the answers to its requests on them."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self) -> None:
         self.objects: dict[int, Any] = {PDFIUM: pdfium}
-        self.objects[READER] = Reader(self.objects)
+        self.reader = self.objects[READER] = Reader(self.objects)
         self.handles = itertools.count(FIRST)
-        self.limit = limit
 
     def answer(self, request: bytes) -> bytes:
         stream = io.BytesIO(request)
@@ -273,7 +274,7 @@ class Server:
         ours = False  # a call on pdfguard's own reader, whose replies have limits of their own
         try:
             op, *arguments = Request(stream, self.objects).load()
-            ours = op == "call" and arguments[0] is self.objects[READER]
+            ours = op == "call" and arguments[0] is self.reader
             reply, held = self.gives(OPERATIONS[op](*arguments))
         except Failure as failure:
             reply = pickle.dumps(failure.reply)
@@ -281,9 +282,10 @@ class Server:
             reply = pickle.dumps(("fail", "damaged", str(error), {}))
         except Exception as error:
             reply = raises(error)
-        if not ours and len(reply) > self.limit:
+        limit = self.reader.result_limit
+        if not ours and len(reply) > limit:
             self.release(held)
-            detail = f"the result is {len(reply)} bytes when copied, over the limit of {self.limit}"
+            detail = f"the result is {len(reply)} bytes when copied, over the limit of {limit}"
             return pickle.dumps(("fail", "too_large", detail, {}))
         return reply
 
@@ -319,9 +321,22 @@ def raises(error: Exception) -> bytes:
     return pickle.dumps(("raise", RuntimeError(f"{type(error).__qualname__}: {error}")))
 
 
-def serve(channel: Channel, limit: int) -> None:
+def find_fonts() -> None:
+    """Have PDFium find the system's fonts now. It otherwise does at the first page that names a font it
+    does not carry, once a process, and that page waits some 15 ms for it."""
+    document = raw.FPDF_CreateNewDocument()
+    font = raw.FPDFText_LoadStandardFont(document, b"Helvetica")
+    if font:
+        raw.FPDFFont_Close(font)
+    raw.FPDF_CloseDocument(document)
+
+
+def serve(channel: Channel) -> None:
     """Answer requests until the calling process closes its end."""
-    server = Server(limit)
+    server = Server()
+    if not channel.poll(0):
+        # No document is waiting: this worker was started ahead of one, and has the time.
+        find_fonts()
     while True:
         try:
             request = channel.recv_bytes()
@@ -350,4 +365,4 @@ if __name__ == "__main__":
     # Ctrl-C reaches every process of the foreground group; the calling process alone ends this one.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     threading.Thread(target=end_with_parent, daemon=True).start()
-    serve(Channel(int(sys.argv[1])), int(sys.argv[2]))
+    serve(Channel(int(sys.argv[1])))

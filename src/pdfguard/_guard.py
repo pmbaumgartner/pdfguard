@@ -1,4 +1,5 @@
-"""The calling process's side: starts the worker, holds it to the limits, and raises its failures.
+"""The calling process's side of a document: its limits and errors, the reading of it through one worker
+after another, and the stand-ins for the objects in those workers.
 
 Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
 """
@@ -7,23 +8,21 @@ import ctypes
 import errno
 import io
 import math
-import multiprocessing
 import operator
 import os
 import pickle
-import signal
-import subprocess
-import sys
 import threading
 import time
 import weakref
 from collections import deque
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, cast
 
-from pdfguard._footprint import footprint
-from pdfguard._wire import PDF, PDFIUM, READER, Channel
+from pdfguard._process import Stopped, WorkerProcess, started
+from pdfguard._wire import PDF, PDFIUM, READER
 
 if TYPE_CHECKING:
     import numpy
@@ -36,7 +35,6 @@ MIB = 2**20
 CHANNELS = {"gray": 1, "rgb": 3}
 WHITE = 0xFF  # every byte of a white pixel, in either color: there is no alpha
 MODES = {"gray": "L", "rgb": "RGB"}  # Pillow's, by color
-POLL_S = 0.02  # between looks at a busy worker's memory and deadline
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -155,97 +153,12 @@ class Bitmap:
         return numpy.frombuffer(self.data, numpy.uint8).reshape(shape)
 
 
-class _Stopped(Exception):
-    """The worker is gone: killed for a limit ("timeout", "memory"), or dead by itself ("crash")."""
-
-    def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.detail = detail
-
-
-class _WorkerProcess:
-    """A running worker and the channel to it."""
-
-    def __init__(self, limits: Limits) -> None:
-        ours, theirs = multiprocessing.Pipe()
-        handle = theirs.fileno()
-        python, environment = _python()
-        result_limit = limits.max_result_mib * MIB
-        # -P: the working directory is not a place to import from.
-        command = [python, "-P", "-m", "pdfguard._worker", str(handle), str(result_limit)]
-        # The worker reads its standard input to learn that the calling process
-        # is gone: this process holds the other end and never writes to it.
-        try:
-            if sys.platform == "win32":
-                # Windows hands a child only the handles that are inheritable and listed.
-                os.set_handle_inheritable(handle, True)
-                startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
-                self.process = subprocess.Popen(
-                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, startupinfo=startup
-                )
-            else:
-                self.process = subprocess.Popen(
-                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(handle,)
-                )
-        except BaseException:
-            ours.close()
-            raise
-        finally:
-            theirs.close()
-        self.channel: Channel = ours
-        # Bytes: the worker sends no more, unless it is broken. A page's text is
-        # bounded by its own limit, at most 4 bytes a character, not by the result limit.
-        self.reply_limit = max(result_limit, 4 * limits.max_text_chars) + MIB
-        self.footprint = 0  # bytes, as last sampled
-
-    def request(self, message: bytes, deadline: float, memory: int) -> bytes:
-        """The worker's reply to `message`. A worker that runs past `deadline`
-        or holds more than `memory` bytes is killed; then, or if it dies,
-        raises `_Stopped`. No worker outlives an exception from here."""
-        try:
-            try:
-                self.channel.send_bytes(message)
-                # The limits hold for a reply too, however soon it comes.
-                while True:
-                    ready = self.channel.poll(POLL_S)
-                    self.footprint = footprint(self.process.pid)
-                    if self.footprint > memory:
-                        raise _Stopped("memory")
-                    if time.monotonic() > deadline:
-                        raise _Stopped("timeout")
-                    if ready:
-                        break
-                reply = self.channel.recv_bytes(self.reply_limit)
-            except (EOFError, OSError):
-                # The channel closed under us, or carried a reply over the size limit.
-                try:
-                    status = self.process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    raise _Stopped("crash", "sent a reply that could not be read") from None
-                if status < 0:
-                    raise _Stopped("crash", f"was killed by {signal.Signals(-status).name}") from None
-                raise _Stopped("crash", f"exited with status {status}") from None
-        except BaseException:
-            self.kill()
-            raise
-        return reply
-
-    def kill(self) -> None:
-        """End the worker now; a second call does nothing. The worker holds nothing that needs a clean exit."""
-        self.process.kill()
-        self.process.wait()
-        self.channel.close()
-        assert self.process.stdin is not None  # a pipe, by the way the process was started
-        self.process.stdin.close()
-
-
 class _Resources:
-    """What a document holds outside this process's own memory, so it can be
-    released when the document is collected without having been closed."""
+    """What a session holds outside this process's own memory, so it can be
+    released when the session is collected without having been closed."""
 
     def __init__(self) -> None:
-        self.worker: _WorkerProcess | None = None
+        self.worker: WorkerProcess | None = None
         self.segment: SharedMemory | None = None  # where the worker draws bitmaps
         self.closed = False
         self.pid = os.getpid()  # the process they belong to: a forked one has only copies of them
@@ -266,9 +179,9 @@ class _Resources:
 class _Held(NamedTuple):
     """Where the object behind a `Remote` is."""
 
-    document: "Document"
+    session: "_Session"
     handle: int  # the worker's name for the object
-    worker: int | None  # which of the document's workers holds it; None for one that every worker holds
+    worker: int | None  # which of the session's workers holds it; None for one that every worker holds
     kind: str  # the name of its type
 
 
@@ -294,23 +207,23 @@ class Remote:
         # Python looks special methods up on the type, never here: the ones passed on are those defined below.
         if name == "_pdfguard" or (name.startswith("__") and name.endswith("__")):
             raise AttributeError(name)
-        document = self._pdfguard.document
-        if name in document._methods(self):
-            return lambda *arguments, **keywords: document._remote("call", self, name, arguments, keywords)
-        return document._remote("get", self, name)
+        session = self._pdfguard.session
+        if name in session.methods(self):
+            return lambda *arguments, **keywords: session.ask("call", self, name, arguments, keywords)
+        return session.ask("get", self, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        self._pdfguard.document._remote("set", self, name, value)
+        self._pdfguard.session.ask("set", self, name, value)
 
     def __call__(self, *arguments: Any, **keywords: Any) -> Any:
-        return self._pdfguard.document._remote("call", self, None, arguments, keywords)
+        return self._pdfguard.session.ask("call", self, None, arguments, keywords)
 
     def __enter__(self) -> Any:
-        return self._pdfguard.document._remote("call", self, "__enter__", (), {})
+        return self._pdfguard.session.ask("call", self, "__enter__", (), {})
 
     def __exit__(self, *exception: object) -> Any:
         # An exception and its traceback cannot be copied to the worker: it learns only that the block ended.
-        return self._pdfguard.document._remote("call", self, "__exit__", (None, None, None), {})
+        return self._pdfguard.session.ask("call", self, "__exit__", (None, None, None), {})
 
     def __bool__(self) -> bool:
         return _do(self, "bool")
@@ -335,7 +248,7 @@ class Remote:
 
 
 def _do(remote: Remote, name: str, *arguments: Any) -> Any:
-    return remote._pdfguard.document._remote("do", name, (remote, *arguments))
+    return remote._pdfguard.session.ask("do", name, (remote, *arguments))
 
 
 # By the name of a type in the worker, the names of its methods. Every worker runs the same pypdfium2.
@@ -345,19 +258,19 @@ _METHODS: dict[str, frozenset[str]] = {}
 class _Request(pickle.Pickler):
     """Pickles a request: a `Remote` goes in as the worker's handle to its object."""
 
-    def __init__(self, file: io.BytesIO, document: "Document") -> None:
+    def __init__(self, file: io.BytesIO, session: "_Session") -> None:
         super().__init__(file, protocol=5)
-        self.document = document
+        self.session = session
         self.bound = False  # whether it names an object that only the present worker holds
 
     def persistent_id(self, obj: object) -> int | None:
         if type(obj) is not Remote:
             return None
         held = obj._pdfguard
-        if held.document is not self.document:
+        if held.session is not self.session:
             raise ValueError("the object belongs to another document")
         if held.worker is not None:
-            if held.worker != self.document._generation:
+            if held.worker != self.session.generation:
                 raise Lost(LOST)
             self.bound = True
         return held.handle
@@ -366,12 +279,12 @@ class _Request(pickle.Pickler):
 class _Reply(pickle.Unpickler):
     """Unpickles a reply: a handle comes out as a `Remote` for the object the worker holds under it."""
 
-    def __init__(self, file: io.BytesIO, document: "Document") -> None:
+    def __init__(self, file: io.BytesIO, session: "_Session") -> None:
         super().__init__(file)
-        self.document = document
+        self.session = session
 
     def persistent_load(self, pid: tuple[int, str]) -> Remote:
-        return self.document._holds(*pid)
+        return self.session.holds(*pid)
 
 
 class Guard:
@@ -386,12 +299,9 @@ class Guard:
 
     def text(self, index: int) -> str:
         """The page's text, in the order PDFium reads it."""
-        document = self._document
         index = operator.index(index)
-        with document._lock:
-            deadline = document._deadline()
-            worker = document._worker(deadline)
-            return document._read(worker, index, deadline, "text", index, document._limits.max_text_chars)
+        with self._document._reading() as session:
+            return session.text(index)
 
     def render(
         self,
@@ -422,31 +332,207 @@ class Guard:
             raise ValueError("long_edge must be at least 1")
         if color not in CHANNELS:
             raise ValueError(f"color must be one of {sorted(CHANNELS)}")
-        document = self._document
         index = operator.index(index)
-        with document._lock:
-            deadline = document._deadline()
+        with self._document._reading() as session:
+            return session.render(index, dpi, long_edge, color, draft)
+
+
+class _Session:
+    """A document read through one worker at a time, which is replaced when it is lost: the worker, the objects
+    the caller holds from it, and the calls on it, which take turns. A `Document` has one for each of its
+    workers."""
+
+    def __init__(self, path: str, password: str | None, limits: Limits) -> None:
+        self.path = path
+        self.password = password
+        self.limits = limits
+        recycle = limits.recycle_mib
+        self._recycle = (limits.memory_mib // 2 if recycle is None else recycle) * MIB
+        self._result_limit = limits.max_result_mib * MIB
+        # The most bytes a worker sends, unless it is broken. A page's text is bounded by its own limit, at most
+        # 4 bytes a character, not by the result limit.
+        self._reply_limit = max(self._result_limit, 4 * limits.max_text_chars) + MIB
+        # Re-entrant: copying a reply here can itself touch an object in the worker.
+        self._lock = threading.RLock()
+        self._resources = _Resources()
+        self._finalizer = weakref.finalize(self, self._resources.close)
+        self.generation = 0  # which worker is the present one: it changes whenever a worker is given up
+        self._live = 0  # objects of the present worker that the caller still holds
+        self._dropped: deque[tuple[int, int]] = deque()  # (worker, handle) of each Remote collected since the last call
+        self._released: list[int] = []  # handles the present worker has yet to be told are dropped
+
+    def open(self) -> None:
+        """Start the worker and have it open the document now, where the first call would otherwise."""
+        with self._lock:
+            self._worker(self._deadline())
+
+    def close(self) -> None:
+        """End the worker, once a call another thread is making on it has ended. Every call from now on raises
+        ValueError, and so does one still waiting for its turn."""
+        self._resources.closed = True  # at once: a call still waiting for the lock finds it closed
+        with self._lock:
+            self._resources.close()
+
+    def check(self) -> None:
+        """Raise unless the session can be read through: ValueError once it is closed, RuntimeError in a process
+        forked after it was opened."""
+        resources = self._resources
+        if resources.closed:
+            raise ValueError("the document is closed")
+        if os.getpid() != resources.pid:
+            # Its worker and the pipe to it are the parent's, which would read the replies meant for this process.
+            raise RuntimeError("the document was opened in the process this one was forked from: open it again here")
+
+    @property
+    def worker_pid(self) -> int | None:
+        """The process ID of the present worker, or None between workers."""
+        worker = self._resources.worker
+        return None if worker is None else worker.process.pid
+
+    def text(self, index: int) -> str:
+        with self._lock:
+            deadline = self._deadline()
+            worker = self._worker(deadline)
+            return self._read(worker, index, deadline, "text", index, self.limits.max_text_chars)
+
+    def render(self, index: int, dpi: float | None, long_edge: int | None, color: Color, draft: bool) -> Bitmap:
+        with self._lock:
+            deadline = self._deadline()
             # One worker for both steps: the page is not opened again between them.
-            worker = document._worker(deadline)
-            points = document._read(worker, index, deadline, "page_size", index)
+            worker = self._worker(deadline)
+            points = self._read(worker, index, deadline, "page_size", index)
             if not all(math.isfinite(edge) and edge > 0 for edge in points):
                 raise Damaged(f"the page's size is {points[0]} x {points[1]} points", index)
             scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(points)
-            width, height = _pixels(points, scale, document._limits.max_pixels)
+            width, height = _pixels(points, scale, self.limits.max_pixels)
             size = width * height * CHANNELS[color]
-            segment = document._segment(size)
+            segment = self._segment(size)
             pixels = segment.buf
             assert pixels is not None  # None only once the segment is closed
             # The segment holds the last bitmap, and the worker may be stopped before it fills it.
             _whiten(pixels, size)
             try:
-                document._read(worker, index, deadline, "render", index, width, height, color, segment.name, draft)
+                self._read(worker, index, deadline, "render", index, width, height, color, segment.name, draft)
             except (Timeout, MemoryExceeded, Crashed) as error:
                 # The worker is gone, and what it drew stays.
                 drawn = bytes(pixels[:size])
                 error.partial = None if drawn.count(WHITE) == size else Bitmap(width, height, color, drawn)
                 raise
             return Bitmap(width, height, color, bytes(pixels[:size]))
+
+    def ask(self, op: str, *arguments: Any) -> Any:
+        """What the worker answers to a request on its objects: what a `Remote` asks."""
+        with self._lock:
+            deadline = self._deadline()
+            generation = self.generation
+            buffer = io.BytesIO()
+            pickler = _Request(buffer, self)
+            pickler.dump((op, *arguments))  # raises Lost for an object of a worker that is gone
+            worker = self._worker(deadline)
+            if pickler.bound and self.generation != generation:
+                raise Lost(LOST)  # the worker had died since the last call
+            return self._request(worker, None, deadline, buffer.getvalue())
+
+    def methods(self, remote: Remote) -> frozenset[str]:
+        kind = remote._pdfguard.kind
+        known = _METHODS.get(kind)
+        if known is None:
+            known = _METHODS[kind] = self.ask("methods", remote)
+        return known
+
+    def holds(self, handle: int, kind: str) -> Remote:
+        """A `Remote` for an object the present worker has come to hold for the caller."""
+        remote = Remote(_Held(self, handle, self.generation, kind))
+        # The finalizer may run at any moment, in any thread: it only leaves a note for the next call.
+        weakref.finalize(remote, self._dropped.append, (self.generation, handle))
+        self._live += 1
+        return remote
+
+    def _deadline(self) -> float:
+        return time.monotonic() + self.limits.timeout_s
+
+    def _segment(self, size: int) -> SharedMemory:
+        """A shared memory segment of at least `size` bytes, kept for the next bitmap."""
+        resources = self._resources
+        if resources.segment is None or resources.segment.size < size:
+            # Let go of the old segment first, so a failure to make the new one leaves none behind.
+            old, resources.segment = resources.segment, None
+            if old is not None:
+                old.close()
+                old.unlink()
+            resources.segment = SharedMemory(create=True, size=size)
+        return resources.segment
+
+    def _reader(self) -> Remote:
+        return Remote(_Held(self, READER, None, "pdfguard._worker.Reader"))
+
+    def _read(self, worker: WorkerProcess, page: int | None, deadline: float, method: str, *arguments: Any) -> Any:
+        """What pdfguard's own reader in `worker` gives for the page."""
+        buffer = io.BytesIO()
+        _Request(buffer, self).dump(("call", self._reader(), method, arguments, {}))
+        return self._request(worker, page, deadline, buffer.getvalue())
+
+    def _worker(self, deadline: float) -> WorkerProcess:
+        """A worker with this document open: the one from the last call, or a
+        new one if that was lost, has died since, or holds too much to keep."""
+        self.check()
+        resources = self._resources
+        while self._dropped:
+            generation, handle = self._dropped.popleft()
+            if generation == self.generation:
+                self._live -= 1
+                self._released.append(handle)
+        worker = resources.worker
+        # A worker is not recycled from under objects the caller holds.
+        if worker is not None and (
+            worker.process.poll() is not None or (worker.footprint > self._recycle and self._live == 0)
+        ):
+            self._give_up()
+            worker = None
+        if worker is None:
+            worker = resources.worker = started()
+            try:
+                self._read(worker, None, deadline, "open", self.path, self.password, self._result_limit)
+            except BaseException:
+                # A worker without the document open can answer nothing else.
+                self._give_up()
+                raise
+        return worker
+
+    def _give_up(self) -> None:
+        """End the present worker, if it has not ended, and with it every object the caller holds from it."""
+        worker = self._resources.worker
+        if worker is not None:
+            worker.kill()
+            self._resources.worker = None
+        self.generation += 1
+        self._live = 0
+        self._released.clear()
+
+    def _request(self, worker: WorkerProcess, page: int | None, deadline: float, request: bytes) -> Any:
+        limits = self.limits
+        released, self._released = self._released, []
+        try:
+            message = pickle.dumps(released) + request
+            reply = worker.request(message, deadline, limits.memory_mib * MIB, self._reply_limit)
+        except BaseException as error:
+            self._give_up()  # request() has ended it
+            if not isinstance(error, Stopped):
+                raise
+            if error.reason == "timeout":
+                raise Timeout(f"no answer within {limits.timeout_s:g} s", page) from None
+            if error.reason == "memory":
+                raise MemoryExceeded(f"the worker held more than {limits.memory_mib} MiB", page) from None
+            raise Crashed(f"the worker {error.detail}", page) from None
+        status, *rest = _Reply(io.BytesIO(reply), self).load()
+        if status == "ok":
+            return rest[0]
+        if status == "raise":
+            raise rest[0]
+        kind, detail, more = rest
+        if kind == "unreadable":
+            raise OSError(more["errno"] or errno.EIO, detail, self.path)
+        raise FAILURES[kind](detail, page)
 
 
 class Document:
@@ -456,6 +542,13 @@ class Document:
     index, and work whatever became of the worker before. `pdf` is the
     document as pypdfium2 has it, for everything else.
 
+    `workers` is how many worker processes may read the document at once: that
+    many threads can call `guard` side by side. The others start when they are
+    first needed, each opens the file itself, and each has the limits to
+    itself. `pdf` is the first worker's alone, and the others read the file
+    without what was changed through it; with one thread reading at a time,
+    every call goes to the first.
+
     Every call that reaches the worker raises a `PdfError` when the document
     or page cannot be read within the limits; the document stays usable, and
     the next call starts a fresh worker if the last one was lost. Pages are
@@ -464,28 +557,30 @@ class Document:
     call raises RuntimeError.
     """
 
-    def __init__(self, path: str | os.PathLike[str], *, password: str | None = None, limits: Limits | None = None):
-        self._path = os.path.abspath(os.fspath(path))
-        self._password = password
-        self._limits = limits or Limits()
-        recycle = self._limits.recycle_mib
-        self._recycle = (self._limits.memory_mib // 2 if recycle is None else recycle) * MIB
-        # Re-entrant: copying a reply here can itself touch an object in the worker.
-        self._lock = threading.RLock()
-        self._resources = _Resources()
-        self._finalizer = weakref.finalize(self, self._resources.close)
-        self._generation = 0  # which worker is the present one: it changes whenever a worker is given up
-        self._live = 0  # objects of the present worker that the caller still holds
-        self._dropped: deque[tuple[int, int]] = deque()  # (worker, handle) of each Remote collected since the last call
-        self._released: list[int] = []  # handles the present worker has yet to be told are dropped
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        password: str | None = None,
+        limits: Limits | None = None,
+        workers: int = 1,
+    ):
+        workers = operator.index(workers)
+        if workers < 1:
+            raise ValueError("workers must be at least 1")
+        self._workers = workers
+        self._first = _Session(os.path.abspath(os.fspath(path)), password, limits or Limits())  # `pdf`'s
+        # A worker each, the first first: the others are made when `guard` first needs them.
+        self._sessions = [self._first]
+        self._busy: set[_Session] = set()  # those a thread is reading through
+        self._turn = threading.Condition()
         # A file that cannot be read at all is the caller's error, not the document's.
-        with open(self._path, "rb"):
+        with open(self._first.path, "rb"):
             pass
         try:
-            with self._lock:
-                self._worker(self._deadline())
+            self._first.open()
         except BaseException:
-            self._resources.close()
+            self._first.close()
             raise
 
     def __enter__(self) -> Self:
@@ -499,15 +594,19 @@ class Document:
         return len(self.pdf)
 
     def close(self) -> None:
-        """End the worker. Reading a closed document raises ValueError."""
-        with self._lock:
-            self._resources.close()
+        """End the document's workers. Reading a closed document raises ValueError."""
+        self._first.close()
+        with self._turn:
+            sessions = list(self._sessions)  # all of them: none is made once the first is closed
+            self._turn.notify_all()  # every thread waiting for a session, to find the document closed
+        for session in sessions[1:]:  # the first is closed above
+            session.close()
 
     @property
     def worker_pid(self) -> int | None:
-        """The process ID of the worker now serving this document, or None between workers."""
-        worker = self._resources.worker
-        return None if worker is None else worker.process.pid
+        """The process ID of the worker now serving this document, the first if it has several, or None
+        between workers."""
+        return self._first.worker_pid
 
     @property
     def guard(self) -> Guard:
@@ -525,146 +624,36 @@ class Document:
         replaced they raise `Lost`, and are to be had again from this property,
         which then gives the document as the new worker opened it.
         """
-        return cast("PdfDocument", Remote(_Held(self, PDF, None, "pypdfium2._helpers.document.PdfDocument")))
+        return cast("PdfDocument", Remote(_Held(self._first, PDF, None, "pypdfium2._helpers.document.PdfDocument")))
 
     @property
     def pdfium(self) -> Any:
         """The `pypdfium2` module in the worker, for its raw API and its other classes."""
-        return Remote(_Held(self, PDFIUM, None, "builtins.module"))
+        return Remote(_Held(self._first, PDFIUM, None, "builtins.module"))
 
-    def _deadline(self) -> float:
-        return time.monotonic() + self._limits.timeout_s
-
-    def _segment(self, size: int) -> SharedMemory:
-        """A shared memory segment of at least `size` bytes, kept for the next bitmap."""
-        resources = self._resources
-        if resources.segment is None or resources.segment.size < size:
-            # Let go of the old segment first, so a failure to make the new one leaves none behind.
-            old, resources.segment = resources.segment, None
-            if old is not None:
-                old.close()
-                old.unlink()
-            resources.segment = SharedMemory(create=True, size=size)
-        return resources.segment
-
-    def _reader(self) -> Remote:
-        return Remote(_Held(self, READER, None, "pdfguard._worker.Reader"))
-
-    def _read(self, worker: _WorkerProcess, page: int | None, deadline: float, method: str, *arguments: Any) -> Any:
-        """What pdfguard's own reader in `worker` gives for the page."""
-        buffer = io.BytesIO()
-        _Request(buffer, self).dump(("call", self._reader(), method, arguments, {}))
-        return self._request(worker, page, deadline, buffer.getvalue())
-
-    def _remote(self, op: str, *arguments: Any) -> Any:
-        """What the worker answers to a request on its objects: what a `Remote` asks."""
-        with self._lock:
-            return self._call(None, self._deadline(), op, *arguments)
-
-    def _methods(self, remote: Remote) -> frozenset[str]:
-        kind = remote._pdfguard.kind
-        known = _METHODS.get(kind)
-        if known is None:
-            known = _METHODS[kind] = self._remote("methods", remote)
-        return known
-
-    def _holds(self, handle: int, kind: str) -> Remote:
-        """A `Remote` for an object the present worker has come to hold for the caller."""
-        remote = Remote(_Held(self, handle, self._generation, kind))
-        # The finalizer may run at any moment, in any thread: it only leaves a note for the next call.
-        weakref.finalize(remote, self._dropped.append, (self._generation, handle))
-        self._live += 1
-        return remote
-
-    def _call(self, page: int | None, deadline: float, *request: Any) -> Any:
-        generation = self._generation
-        buffer = io.BytesIO()
-        pickler = _Request(buffer, self)
-        pickler.dump(request)  # raises Lost for an object of a worker that is gone
-        worker = self._worker(deadline)
-        if pickler.bound and self._generation != generation:
-            raise Lost(LOST)  # the worker had died since the last call
-        return self._request(worker, page, deadline, buffer.getvalue())
-
-    def _worker(self, deadline: float) -> _WorkerProcess:
-        """A worker with this document open: the one from the last call, or a
-        new one if that was lost, has died since, or holds too much to keep."""
-        resources = self._resources
-        if resources.closed:
-            raise ValueError("the document is closed")
-        if os.getpid() != resources.pid:
-            # Its worker and the pipe to it are the parent's, which would read the replies meant for this process.
-            raise RuntimeError("the document was opened in the process this one was forked from: open it again here")
-        while self._dropped:
-            generation, handle = self._dropped.popleft()
-            if generation == self._generation:
-                self._live -= 1
-                self._released.append(handle)
-        worker = resources.worker
-        # A worker is not recycled from under objects the caller holds.
-        if worker is not None and (
-            worker.process.poll() is not None or (worker.footprint > self._recycle and self._live == 0)
-        ):
-            self._give_up()
-            worker = None
-        if worker is None:
-            worker = resources.worker = _WorkerProcess(self._limits)
-            try:
-                self._read(worker, None, deadline, "open", self._path, self._password)
-            except BaseException:
-                # A worker without the document open can answer nothing else.
-                self._give_up()
-                raise
-        return worker
-
-    def _give_up(self) -> None:
-        """End the present worker, if it has not ended, and with it every object the caller holds from it."""
-        worker = self._resources.worker
-        if worker is not None:
-            worker.kill()
-            self._resources.worker = None
-        self._generation += 1
-        self._live = 0
-        self._released.clear()
-
-    def _request(self, worker: _WorkerProcess, page: int | None, deadline: float, request: bytes) -> Any:
-        limits = self._limits
-        released, self._released = self._released, []
+    @contextmanager
+    def _reading(self) -> Generator[_Session]:
+        """A session to read a page through, which no other thread reads through meanwhile: the first that is
+        free, so that a caller with one thread sees what it changed through `pdf`, or a new one, of which there
+        come to be as many as are needed at once, up to `workers`."""
+        with self._turn:
+            while True:
+                self._first.check()  # each time round: the document may have been closed while this thread waited
+                session = next((session for session in self._sessions if session not in self._busy), None)
+                if session is None and len(self._sessions) < self._workers:
+                    # It starts its worker in the call that first reads through it, within that call's time limit.
+                    session = _Session(self._first.path, self._first.password, self._first.limits)
+                    self._sessions.append(session)
+                if session is not None:
+                    break
+                self._turn.wait()
+            self._busy.add(session)
         try:
-            reply = worker.request(pickle.dumps(released) + request, deadline, limits.memory_mib * MIB)
-        except BaseException as error:
-            self._give_up()  # request() has ended it
-            if not isinstance(error, _Stopped):
-                raise
-            if error.reason == "timeout":
-                raise Timeout(f"no answer within {limits.timeout_s:g} s", page) from None
-            if error.reason == "memory":
-                raise MemoryExceeded(f"the worker held more than {limits.memory_mib} MiB", page) from None
-            raise Crashed(f"the worker {error.detail}", page) from None
-        status, *rest = _Reply(io.BytesIO(reply), self).load()
-        if status == "ok":
-            return rest[0]
-        if status == "raise":
-            raise rest[0]
-        kind, detail, more = rest
-        if kind == "unreadable":
-            raise OSError(more["errno"] or errno.EIO, detail, self._path)
-        raise FAILURES[kind](detail, page)
-
-
-def _python() -> tuple[str, dict[str, str] | None]:
-    """The interpreter to start a worker with, and the environment to start it
-    in, or None for this process's own.
-
-    In a virtual environment on Windows, sys.executable is a launcher that runs
-    the interpreter as a child of its own: a second process, whose memory the
-    limit would never see. As multiprocessing does there, start the interpreter
-    itself and tell it which environment it belongs to.
-    """
-    base = getattr(sys, "_base_executable", None) or sys.executable
-    if sys.platform == "win32" and os.path.normcase(base) != os.path.normcase(sys.executable):
-        return base, {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
-    return sys.executable, None
+            yield session
+        finally:
+            with self._turn:
+                self._busy.remove(session)
+                self._turn.notify()
 
 
 def _whiten(pixels: memoryview, size: int) -> None:

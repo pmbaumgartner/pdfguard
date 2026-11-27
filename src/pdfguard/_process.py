@@ -1,0 +1,179 @@
+"""The worker processes, as the calling process sees them: starting one, a request to it held to a deadline
+and a memory limit, and the idle ones that `warm` keeps started for the documents opened next.
+
+Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
+"""
+
+import atexit
+import multiprocessing
+import operator
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from contextlib import suppress
+
+from pdfguard._footprint import footprint
+from pdfguard._wire import Channel
+
+POLL_S = 0.02  # between looks at a busy worker's memory and deadline
+
+
+class Stopped(Exception):
+    """The worker is gone: killed for a limit ("timeout", "memory"), or dead by itself ("crash")."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail
+
+
+class WorkerProcess:
+    """A running worker and the channel to it."""
+
+    def __init__(self) -> None:
+        ours, theirs = multiprocessing.Pipe()
+        handle = theirs.fileno()
+        python, environment = _python()
+        # -P: the working directory is not a place to import from.
+        command = [python, "-P", "-m", "pdfguard._worker", str(handle)]
+        # The worker reads its standard input to learn that the calling process
+        # is gone: this process holds the other end and never writes to it.
+        try:
+            if sys.platform == "win32":
+                # Windows hands a child only the handles that are inheritable and listed.
+                os.set_handle_inheritable(handle, True)
+                startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                self.process = subprocess.Popen(
+                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, startupinfo=startup
+                )
+            else:
+                self.process = subprocess.Popen(
+                    command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(handle,)
+                )
+        except BaseException:
+            ours.close()
+            raise
+        finally:
+            theirs.close()
+        self.channel: Channel = ours
+        self.footprint = 0  # bytes, as last sampled
+
+    def request(self, message: bytes, deadline: float, memory_bytes: int, reply_limit_bytes: int) -> bytes:
+        """The worker's reply to `message`, of at most `reply_limit_bytes`. A
+        worker that runs past `deadline` or holds more than `memory_bytes` is
+        killed; then, or if it dies or its reply is longer, raises `Stopped`.
+        No worker outlives an exception from here."""
+        try:
+            try:
+                self.channel.send_bytes(message)
+                # The limits hold for a reply too, however soon it comes.
+                while True:
+                    ready = self.channel.poll(POLL_S)
+                    self.footprint = footprint(self.process.pid)
+                    if self.footprint > memory_bytes:
+                        raise Stopped("memory")
+                    if time.monotonic() > deadline:
+                        raise Stopped("timeout")
+                    if ready:
+                        break
+                reply = self.channel.recv_bytes(reply_limit_bytes)
+            except (EOFError, OSError):
+                # The channel closed under us, or carried a reply over the size limit.
+                try:
+                    status = self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    raise Stopped("crash", "sent a reply that could not be read") from None
+                if status < 0:
+                    raise Stopped("crash", f"was killed by {signal.Signals(-status).name}") from None
+                raise Stopped("crash", f"exited with status {status}") from None
+        except BaseException:
+            self.kill()
+            raise
+        return reply
+
+    def kill(self) -> None:
+        """End the worker now; a second call does nothing. The worker holds nothing that needs a clean exit."""
+        self.process.kill()
+        self.process.wait()
+        self.channel.close()
+        assert self.process.stdin is not None  # a pipe, by the way the process was started
+        self.process.stdin.close()
+
+
+_spares: deque[WorkerProcess] = deque()  # started and idle, oldest first, for the documents opened next
+_spares_wanted = 0
+_spares_pid = os.getpid()  # the process they belong to: a forked one has only copies of them
+_spares_lock = threading.Lock()
+
+
+def warm(count: int) -> None:
+    """Keep `count` workers started and idle, for the documents opened next.
+
+    A document then takes one of them instead of starting its own, when it is
+    opened and when it replaces a worker it lost, and another is started in
+    its place. Starting a worker is most of what a small document costs, and
+    this has it done ahead, on a processor that would otherwise be idle; it is
+    no less work. `warm(0)` ends the idle workers, and is how pdfguard starts.
+    """
+    global _spares_wanted
+    count = operator.index(count)
+    if count < 0:
+        raise ValueError("count must not be negative")
+    with _spares_lock:
+        _own_spares()
+        _spares_wanted = count
+        while len(_spares) > count:
+            _spares.pop().kill()
+        _top_up()
+
+
+def started() -> WorkerProcess:
+    """A worker for a document: the oldest idle one that `warm` had started, or a new one."""
+    with _spares_lock:
+        _own_spares()
+        worker = None
+        while _spares and worker is None:
+            spare = _spares.popleft()
+            if spare.process.poll() is None:
+                worker = spare
+            else:
+                spare.kill()  # it died while idle
+        # A spare that cannot be started is no failure of the document's.
+        with suppress(OSError):
+            _top_up()
+    return worker or WorkerProcess()
+
+
+def _top_up() -> None:
+    while len(_spares) < _spares_wanted:
+        _spares.append(WorkerProcess())
+
+
+def _own_spares() -> None:
+    """In a forked process, forget the idle workers: they are the parent's, which goes on using them."""
+    global _spares_pid
+    if os.getpid() != _spares_pid:
+        _spares.clear()
+        _spares_pid = os.getpid()
+
+
+atexit.register(warm, 0)
+
+
+def _python() -> tuple[str, dict[str, str] | None]:
+    """The interpreter to start a worker with, and the environment to start it
+    in, or None for this process's own.
+
+    In a virtual environment on Windows, sys.executable is a launcher that runs
+    the interpreter as a child of its own: a second process, whose memory the
+    limit would never see. As multiprocessing does there, start the interpreter
+    itself and tell it which environment it belongs to.
+    """
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    if sys.platform == "win32" and os.path.normcase(base) != os.path.normcase(sys.executable):
+        return base, {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+    return sys.executable, None
