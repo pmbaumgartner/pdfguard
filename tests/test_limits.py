@@ -26,7 +26,13 @@ STOP = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
 
 def workers() -> set[int]:
     """The process IDs of the pdfguard workers this process has running."""
-    return {child.pid for child in psutil.Process().children() if "pdfguard._worker" in child.cmdline()}
+    found = set()
+    for child in psutil.Process().children():
+        # Windows can still list a worker a moment after it has exited, with no command line to read.
+        with suppress(psutil.NoSuchProcess):
+            if "pdfguard._worker" in child.cmdline():
+                found.add(child.pid)
+    return found
 
 
 def wait_until(condition: Callable[[], bool], seconds: float) -> bool:
