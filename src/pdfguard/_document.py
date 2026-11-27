@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pdfguard._errors import Damaged, WorkerLost
-from pdfguard._session import Limits, Session
-from pdfguard._wire import CHANNELS, PDF, PDFIUM
+from pdfguard._slot import Limits, Slot
+from pdfguard._wire import BYTES_PER_PIXEL, PDF, PDFIUM
 
 if TYPE_CHECKING:
     import numpy
@@ -55,7 +55,7 @@ class Bitmap:
         three values for "rgb". The array reads `data` in place, and so is read-only."""
         import numpy
 
-        channels = CHANNELS[self.color]
+        channels = BYTES_PER_PIXEL[self.color]
         shape = (self.height, self.width) if channels == 1 else (self.height, self.width, channels)
         return numpy.frombuffer(self.data, numpy.uint8).reshape(shape)
 
@@ -63,7 +63,7 @@ class Bitmap:
 class Document:
     """An open PDF, read through a worker process of its own.
 
-    `path` is the file to read, or the document itself as `bytes`, which
+    `source` is a file's path, or the document itself as `bytes`, which
     every worker is given a copy of.
 
     `text` and `render` are pdfguard's own: they take a page's index, and
@@ -74,9 +74,10 @@ class Document:
     `workers` is how many worker processes may read the document at once: that
     many threads can call `text` and `render` side by side. The others start
     when they are first needed, each opens the document itself, and each has
-    the limits to itself. `pdf` is the first worker's alone, and the others
-    read the document without what was changed through it; with one thread
-    reading at a time, every call goes to the first.
+    the limits to itself. `pdf` is the first worker's alone (or, once that
+    one is lost, its replacement's), and the others read the document
+    without what was changed through it; with one thread reading at a time,
+    every call goes to the first.
 
     Every call that reaches the worker raises a `PdfError` when the document
     or page cannot be read within the limits; the document stays usable, and
@@ -88,7 +89,7 @@ class Document:
 
     def __init__(
         self,
-        path: str | os.PathLike[str] | bytes,
+        source: str | os.PathLike[str] | bytes,
         *,
         password: str | None = None,
         limits: Limits | None = None,
@@ -97,16 +98,16 @@ class Document:
         workers = operator.index(workers)
         if workers < 1:
             raise ValueError("workers must be at least 1")
-        source = path if isinstance(path, bytes) else os.path.abspath(os.fspath(path))
+        source = source if isinstance(source, bytes) else os.path.abspath(os.fspath(source))
         if isinstance(source, str):
             # A file that cannot be read at all fails here, without a worker started for it.
             with open(source, "rb"):
                 pass
         self._workers = workers
-        self._first = Session(source, password, limits or Limits())  # `pdf`'s
-        # A worker each, the first first: the others are made when `text` or `render` first needs them.
-        self._sessions = [self._first]
-        self._busy: set[Session] = set()  # those a thread is reading through
+        self._first = Slot(source, password, limits or Limits())  # `pdf`'s
+        # A slot for each worker, the first first: the others are made when `text` or `render` first needs them.
+        self._slots = [self._first]
+        self._busy: set[Slot] = set()  # those a thread is reading through
         self._turn = threading.Condition()
         try:
             self._first.open()
@@ -129,16 +130,16 @@ class Document:
         """End the document's workers. Reading a closed document raises ValueError."""
         self._first.close()
         with self._turn:
-            sessions = list(self._sessions)  # all of them: none is made once the first is closed
-            self._turn.notify_all()  # every thread waiting for a session, to find the document closed
-        for session in sessions[1:]:  # the first is closed above
-            session.close()
+            slots = list(self._slots)  # all of them: none is made once the first is closed
+            self._turn.notify_all()  # every thread waiting for a slot, to find the document closed
+        for slot in slots[1:]:  # the first is closed above
+            slot.close()
 
     def text(self, index: int) -> str:
         """The page's text, in the order PDFium reads it."""
         index = operator.index(index)
-        with self._free_session() as session, session.reading(index) as read:
-            return read("text", index, session.limits.max_text_chars)
+        with self._free_slot() as slot, slot.reading(index) as read:
+            return read("text", index, slot.limits.max_text_chars)
 
     def render(
         self,
@@ -163,18 +164,18 @@ class Document:
             raise ValueError("dpi must be positive")
         if long_edge is not None and long_edge < 1:
             raise ValueError("long_edge must be at least 1")
-        if color not in CHANNELS:
-            raise ValueError(f"color must be one of {sorted(CHANNELS)}")
+        if color not in BYTES_PER_PIXEL:
+            raise ValueError(f"color must be one of {sorted(BYTES_PER_PIXEL)}")
         index = operator.index(index)
         # One worker for both steps: the page is not opened again between them.
-        with self._free_session() as session, session.reading(index) as read:
+        with self._free_slot() as slot, slot.reading(index) as read:
             points = read("page_size", index)
             if not all(math.isfinite(edge) and edge > 0 for edge in points):
                 raise Damaged(f"the page's size is {points[0]} x {points[1]} points", index)
             scale = (72.0 if dpi is None else dpi) / 72 if long_edge is None else long_edge / max(points)
-            width, height = _pixels(points, scale, session.limits.max_pixels)
-            size = width * height * CHANNELS[color]
-            segment = session.segment(size)
+            width, height = _pixels(points, scale, slot.limits.max_pixels)
+            size = width * height * BYTES_PER_PIXEL[color]
+            segment = slot.segment(size)
             pixels = segment.buf
             assert pixels is not None  # None only once the segment is closed
             # The segment holds the last bitmap, and the worker may be stopped before it fills it.
@@ -196,8 +197,8 @@ class Document:
         """The process IDs of the workers serving this document now, the first worker's first if it has one;
         a worker that was lost has none until the next call that needs it."""
         with self._turn:
-            sessions = list(self._sessions)
-        return tuple(pid for session in sessions if (pid := session.worker_pid) is not None)
+            slots = list(self._slots)
+        return tuple(pid for slot in slots if (pid := slot.worker_pid) is not None)
 
     @property
     def pdf(self) -> "PdfDocument":
@@ -212,35 +213,35 @@ class Document:
         """
         # Typed as what it stands for, so that pypdfium2's names and signatures are checked and completed. It is a
         # `Remote`, as is every pypdfium2 object it gives; `pdfium` is a module, which no annotation can name.
-        return cast("PdfDocument", self._first.shared(PDF, "pypdfium2._helpers.document.PdfDocument"))
+        return cast("PdfDocument", self._first.fixed(PDF, "pypdfium2._helpers.document.PdfDocument"))
 
     @property
     def pdfium(self) -> Any:
         """The `pypdfium2` module in the worker, for its raw API and its other classes, as a `Remote`."""
-        return self._first.shared(PDFIUM, "builtins.module")
+        return self._first.fixed(PDFIUM, "builtins.module")
 
     @contextmanager
-    def _free_session(self) -> Generator[Session]:
-        """A session to read a page through, which no other thread reads through meanwhile: the first that is
+    def _free_slot(self) -> Generator[Slot]:
+        """A slot to read a page through, which no other thread reads through meanwhile: the first that is
         free, so that a caller with one thread sees what it changed through `pdf`, or a new one, of which there
         come to be as many as are needed at once, up to `workers`."""
         with self._turn:
             while True:
                 self._first.check()  # each time round: the document may have been closed while this thread waited
-                session = next((session for session in self._sessions if session not in self._busy), None)
-                if session is None and len(self._sessions) < self._workers:
+                slot = next((slot for slot in self._slots if slot not in self._busy), None)
+                if slot is None and len(self._slots) < self._workers:
                     # It starts its worker in the call that first reads through it, within that call's time limit.
-                    session = Session(self._first.source, self._first.password, self._first.limits)
-                    self._sessions.append(session)
-                if session is not None:
+                    slot = Slot(self._first.source, self._first.password, self._first.limits)
+                    self._slots.append(slot)
+                if slot is not None:
                     break
                 self._turn.wait()
-            self._busy.add(session)
+            self._busy.add(slot)
         try:
-            yield session
+            yield slot
         finally:
             with self._turn:
-                self._busy.remove(session)
+                self._busy.remove(slot)
                 self._turn.notify()
 
 

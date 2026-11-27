@@ -32,7 +32,7 @@ from pdfguard._errors import (
     WorkerLost,
 )
 from pdfguard._process import warm
-from pdfguard._session import Limits, Remote
+from pdfguard._slot import Limits, Remote
 
 open = Document
 

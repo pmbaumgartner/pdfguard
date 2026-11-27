@@ -15,7 +15,7 @@ import psutil
 import pytest
 
 import pdfguard
-from pdfguard import _process, _session
+from pdfguard import _process, _slot
 from pdfguard._footprint import footprint
 
 Pdfs = Callable[[str], Path]
@@ -149,36 +149,36 @@ def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(p
     assert len(closed) == len(texts)
 
 
-def test_a_document_takes_a_worker_started_ahead(pdf: Pdfs) -> None:
+def test_a_document_takes_a_spare_worker(pdf: Pdfs) -> None:
     pdfguard.warm(1)
     try:
-        (ahead,) = workers()
+        (spare,) = workers()
         with pdfguard.open(pdf("report")) as document:
-            assert document.worker_pids == (ahead,)
+            assert document.worker_pids == (spare,)
             assert document.text(0) == "Page one of the report"
         (after,) = workers()  # started in its place
-        assert after != ahead
+        assert after != spare
     finally:
         pdfguard.warm(0)
     assert wait_until(lambda: footprint(after) == 0, seconds=1)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
-def test_a_forked_process_leaves_its_parents_idle_workers_alone(pdf: Pdfs) -> None:
+def test_a_forked_process_leaves_its_parents_spare_workers_alone(pdf: Pdfs) -> None:
     pdfguard.warm(1)
     try:
-        (ahead,) = workers()
+        (spare,) = workers()
         child = os.fork()
         if child == 0:
             try:
                 with pdfguard.open(pdf("report")) as document:
-                    os._exit(0 if document.worker_pids != (ahead,) else 1)
+                    os._exit(0 if document.worker_pids != (spare,) else 1)
             finally:
                 os._exit(2)  # failed some other way
         _, status = os.waitpid(child, 0)
         assert os.waitstatus_to_exitcode(status) == 0
         with pdfguard.open(pdf("report")) as document:
-            assert document.worker_pids == (ahead,)
+            assert document.worker_pids == (spare,)
             assert document.text(0) == "Page one of the report"
     finally:
         pdfguard.warm(0)
@@ -220,7 +220,7 @@ def test_a_bitmap_that_finds_no_shared_memory_fails_and_the_document_reads_on(
         raise OSError(28, "No space left on device")
 
     with monkeypatch.context() as patch:
-        patch.setattr(_session, "SharedMemory", full)
+        patch.setattr(_slot, "SharedMemory", full)
         with pytest.raises(OSError):
             document.render(0, dpi=144)  # a larger segment than the first
     assert document.render(0).width == 100

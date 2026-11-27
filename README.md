@@ -149,9 +149,9 @@ with pdfguard.open("report.pdf") as document:
 
 Each call runs in the worker, under the limits. A result that can be copied comes to your process as itself:
 numbers, strings, tuples, lists, dicts, Pillow images, numpy arrays. pypdfium2's own objects, and those of
-ctypes, stay in the worker, and you get a stand-in: reading or setting an attribute, calling a method, indexing
-and iterating all happen there. Arguments go the same way: a stand-in as the object it stands for, anything else
-as a copy.
+ctypes, stay in the worker, and you get a `pdfguard.Remote` for each: reading or setting an attribute, calling a
+method, indexing and iterating all happen there. Arguments go the same way: a `Remote` as the object it stands
+for, anything else as a copy.
 
 Where this differs from pypdfium2 in your own process:
 
@@ -161,9 +161,8 @@ Where this differs from pypdfium2 in your own process:
 - Each call has the time limit to itself, so a page read in three calls may take three times `timeout_s`.
 - A worker is not recycled (`recycle_mib`) while you hold objects from it. Let pages go when you are done with
   them.
-- `isinstance(page, pypdfium2.PdfPage)` is false. `isinstance(page, pdfguard.Remote)` is true of every stand-in,
-  and of nothing that was copied. An object you pass in, such as a buffer to save into, reaches the worker as a
-  copy.
+- `isinstance(page, pypdfium2.PdfPage)` is false. `isinstance(page, pdfguard.Remote)` is true, and is false of
+  anything that was copied. An object you pass in, such as a buffer to save into, reaches the worker as a copy.
 - The document is opened with `init_forms()` called, so that form fields are drawn. Leave closing it to
   `document.close()`.
 - A bitmap is quicker through `document.render`, which draws into shared memory, than through `page.render()`,
@@ -171,12 +170,13 @@ Where this differs from pypdfium2 in your own process:
 
 ## Many small documents, or a few long ones
 
-Starting a worker is most of what opening a small document costs. `pdfguard.warm(2)` keeps two workers started
-and idle: a document takes one when it is opened, or when it replaces a worker it lost, and another starts in its
-place. An idle worker also has PDFium find the system's fonts ahead of time, which the first page with text would
-otherwise wait for. This is the same work, done ahead on a processor that would otherwise be idle: it speeds up a
-loop that reads one document after another, and does little for a pool of threads that already keeps every
-processor busy. Each idle worker holds about 20 MiB, and `pdfguard.warm(0)` ends them.
+Starting a worker is most of what opening a small document costs. `pdfguard.warm(2)` keeps two spare workers:
+workers started and idle, for the documents opened next. A document takes a spare when it is opened, or when it
+replaces a worker it lost, and another starts in its place. A spare also has PDFium find the system's fonts ahead
+of time, which the first page with text would otherwise wait for. This is the same work, done ahead on a
+processor that would otherwise be idle: it speeds up a loop that reads one document after another, and does
+little for a pool of threads that already keeps every processor busy. Each spare holds about 20 MiB, and
+`pdfguard.warm(0)` ends them.
 
 `pdfguard.open(path, workers=4)` lets four threads read one document at once:
 

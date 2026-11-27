@@ -1,5 +1,5 @@
 """The worker processes, as the calling process sees them: starting one, a request to it held to a deadline
-and a memory limit, and the idle ones that `warm` keeps started for the documents opened next.
+and a memory limit, and the spare workers that `warm` keeps started for the documents opened next.
 
 Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
 """
@@ -104,13 +104,14 @@ _spares_lock = threading.Lock()
 
 
 def warm(count: int) -> None:
-    """Keep `count` workers started and idle, for the documents opened next.
+    """Keep `count` spare workers: workers started and idle, for the documents opened next.
 
-    A document then takes one of them instead of starting its own, when it is
-    opened and when it replaces a worker it lost, and another is started in
-    its place. Starting a worker is most of what a small document costs, and
-    this has it done ahead, on a processor that would otherwise be idle; it is
-    no less work. `warm(0)` ends the idle workers, and is how pdfguard starts.
+    A document then takes a spare instead of starting its own worker, when it
+    is opened and when it replaces a worker it lost, and another spare is
+    started in its place. Starting a worker is most of what a small document
+    costs, and this has it done ahead, on a processor that would otherwise be
+    idle; it is no less work. `warm(0)` ends the spares, and is how pdfguard
+    starts.
     """
     global _spares_wanted
     count = operator.index(count)
@@ -124,8 +125,8 @@ def warm(count: int) -> None:
         _top_up()
 
 
-def started() -> WorkerProcess:
-    """A worker for a document: the oldest idle one that `warm` had started, or a new one."""
+def take_worker() -> WorkerProcess:
+    """A worker for a document: the oldest spare that `warm` had started, or a new one."""
     with _spares_lock:
         _own_spares()
         worker = None
@@ -147,7 +148,7 @@ def _top_up() -> None:
 
 
 def _own_spares() -> None:
-    """In a forked process, forget the idle workers: they are the parent's, which goes on using them."""
+    """In a forked process, forget the spares: they are the parent's, which goes on using them."""
     global _spares_pid
     if os.getpid() != _spares_pid:
         _spares.clear()

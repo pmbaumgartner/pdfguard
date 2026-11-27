@@ -1,5 +1,5 @@
 """What the calling process and the worker share: the channel between them, the
-numbers of the objects that every worker holds, and the bytes of a pixel."""
+fixed handles of the objects that every worker holds, and the bytes per pixel of each color."""
 
 import sys
 
@@ -9,7 +9,7 @@ if sys.platform == "win32":
 else:
     from multiprocessing.connection import Connection as Channel
 
-# Handles that name the same object in every worker of a document, so that what
+# Fixed handles: they name the same object in every worker of a document, so that what
 # the calling process holds for one goes on working when the worker is replaced.
 READER = 0  # pdfguard's own reader, which draws bitmaps and collects text
 PDFIUM = 1  # the pypdfium2 module
@@ -17,6 +17,6 @@ PDF = 2  # the open document, a pypdfium2.PdfDocument
 FIRST = 3  # the lowest handle of an object the calling process came to hold by asking
 
 # By color, the bytes of one pixel of a bitmap: the calling process sizes it, and the worker draws into it.
-CHANNELS = {"gray": 1, "rgb": 3}
+BYTES_PER_PIXEL = {"gray": 1, "rgb": 3}
 
-__all__ = ["CHANNELS", "FIRST", "PDF", "PDFIUM", "READER", "Channel"]
+__all__ = ["BYTES_PER_PIXEL", "FIRST", "PDF", "PDFIUM", "READER", "Channel"]

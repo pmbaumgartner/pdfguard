@@ -11,7 +11,7 @@ calls it, or calls one of its methods. What comes of that is copied into the
 reply if it can be, as numbers, text, containers and images can. Anything else,
 and every object of pypdfium2's or of ctypes', stays here, and the reply
 carries a handle to it for later requests to name. Three objects are held under
-handles of their own: pdfguard's `Reader`, the pypdfium2 module and, once the
+fixed handles: pdfguard's `Reader`, the pypdfium2 module and, once the
 reader has opened it, the document.
 
 An exception a request raises is raised again in the calling process. One that
@@ -40,7 +40,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
 from pdfguard._errors import Damaged, Encrypted, ResultTooLarge, TextTooLong
-from pdfguard._wire import CHANNELS, FIRST, PDF, PDFIUM, READER, Channel
+from pdfguard._wire import BYTES_PER_PIXEL, FIRST, PDF, PDFIUM, READER, Channel
 
 # Annotations are drawn, as viewers show them. The limited image cache drops
 # decoded images while the page is drawn instead of keeping them all until it
@@ -125,7 +125,7 @@ class Reader:
         """Draw the page into the calling process's shared memory segment, `height` packed rows of `width` pixels,
         over the white the calling process has filled them with."""
         bitmap_format, color_flags = FORMATS[color]
-        channels = CHANNELS[color]
+        channels = BYTES_PER_PIXEL[color]
         document, index = self.page(index)
         with closing(document[index]) as page, shared_pixels(segment, width * height * channels) as pixels:
             # Rows are packed: the stride is the row's own length, without PDFium's padding to 4 bytes.
@@ -176,7 +176,7 @@ def methods(target: object) -> frozenset[str]:
     return frozenset(name for name in dir(kind) if callable(getattr(kind, name, None)))
 
 
-# What a request can do with an object: what the calling process asks of a stand-in for it, an attribute read
+# What a request can do with an object: what the calling process asks of a `Remote` for it, an attribute read
 # or set, a call, or what Python's own syntax does with it (`len(a)`, `a[b]`, `for b in a`).
 OPERATIONS: dict[str, Callable[..., Any]] = {
     "get": getattr,
@@ -207,14 +207,14 @@ class Request(pickle.Unpickler):
 class Reply(pickle.Pickler):
     """Pickles a reply: an object that stays here goes in as a new handle to it, with the name of its type."""
 
-    def __init__(self, file: io.BytesIO, server: "Server", whole: object) -> None:
+    def __init__(self, file: io.BytesIO, server: "Server", always_held: object) -> None:
         super().__init__(file, protocol=5)
         self.server = server
-        self.whole = whole  # an object to hold here whatever it is
+        self.always_held = always_held  # an object to hold here even if it could be copied
         self.held: list[int] = []
 
     def persistent_id(self, obj: object) -> tuple[int, str] | None:
-        if obj is not self.whole and not stays(obj):
+        if obj is not self.always_held and not stays(obj):
             return None
         handle = next(self.server.handles)
         self.server.objects[handle] = obj
@@ -259,9 +259,9 @@ class Server:
             # It cannot be copied to the calling process: hold all of it here.
             return self.pickled(result, result)
 
-    def pickled(self, result: Any, whole: object) -> tuple[bytes, list[int]]:
+    def pickled(self, result: Any, always_held: object) -> tuple[bytes, list[int]]:
         buffer = io.BytesIO()
-        reply = Reply(buffer, self, whole)
+        reply = Reply(buffer, self, always_held)
         try:
             reply.dump(("ok", result))
         except BaseException:
@@ -297,7 +297,7 @@ def serve(channel: Channel) -> None:
     """Answer requests until the calling process closes its end."""
     server = Server()
     if not channel.poll(0):
-        # No document is waiting: this worker was started ahead of one, and has the time.
+        # No document is waiting: this is a spare, started ahead of one, and has the time.
         find_fonts()
     while True:
         try:

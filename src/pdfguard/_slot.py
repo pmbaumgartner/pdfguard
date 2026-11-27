@@ -1,5 +1,5 @@
-"""A document read through one worker after another: its limits, the session that holds the worker and the
-objects the caller holds from it, and the stand-ins for those objects.
+"""A document read through one worker after another: its limits, the slot that holds the worker and the
+objects the caller holds from it, and the `Remote`s that stand for those objects.
 
 Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
 """
@@ -18,7 +18,7 @@ from multiprocessing.shared_memory import SharedMemory
 from typing import Any, NamedTuple
 
 from pdfguard._errors import PdfError, Stale
-from pdfguard._process import WorkerProcess, started
+from pdfguard._process import WorkerProcess, take_worker
 from pdfguard._wire import READER
 
 MIB = 2**20
@@ -28,6 +28,11 @@ STALE = "the object was in a worker that is gone; get it again from the document
 @dataclass(frozen=True, kw_only=True)
 class Limits:
     """What reading one document may cost.
+
+    A call is one thing the caller does: `Document.text`, `Document.render`,
+    or one operation on a `Remote`. It can make several requests of the
+    worker, each a message and its reply, such as having a new worker open
+    the document first.
 
     `timeout_s` is the longest any one call may take, and `memory_mib` the most
     its worker process may hold; a call that passes either fails, and the
@@ -63,8 +68,8 @@ class Limits:
 
 
 class _Resources:
-    """What a session holds outside this process's own memory, so it can be
-    released when the session is collected without having been closed."""
+    """What a slot holds outside this process's own memory, so it can be
+    released when the slot is collected without having been closed."""
 
     def __init__(self) -> None:
         self.worker: WorkerProcess | None = None
@@ -88,10 +93,10 @@ class _Resources:
 class _Held(NamedTuple):
     """Where the object behind a `Remote` is."""
 
-    session: "Session"
+    slot: "Slot"
     handle: int  # the worker's name for the object
-    worker: int | None  # which of the session's workers holds it; None for one that every worker holds
-    kind: str  # the name of its type
+    generation: int | None  # which of the slot's workers holds it; None for an object under a fixed handle
+    type_name: str  # the qualified name of its type
 
 
 class Remote:
@@ -110,13 +115,13 @@ class Remote:
         object.__setattr__(self, "_pdfguard", held)
 
     def __repr__(self) -> str:
-        return f"<{self._pdfguard.kind} in a pdfguard worker>"
+        return f"<{self._pdfguard.type_name} in a pdfguard worker>"
 
     def __getattr__(self, name: str) -> Any:
         # Python looks special methods up on the type, never here: the ones passed on are those defined below.
         if name == "_pdfguard" or (name.startswith("__") and name.endswith("__")):
             raise AttributeError(name)
-        if name in self._pdfguard.session.methods(self):
+        if name in self._pdfguard.slot.methods(self):
             return lambda *arguments, **keywords: _ask(self, "call", name, arguments, keywords)
         return _ask(self, "get", name)
 
@@ -157,7 +162,7 @@ class Remote:
 
 def _ask(remote: Remote, op: str, *arguments: Any) -> Any:
     """What the worker answers to the operation `op` on the object behind `remote`."""
-    return remote._pdfguard.session.ask(op, remote, *arguments)
+    return remote._pdfguard.slot.ask(op, remote, *arguments)
 
 
 # By the name of a type in the worker, the names of its methods. Every worker runs the same pypdfium2.
@@ -167,19 +172,19 @@ _METHODS: dict[str, frozenset[str]] = {}
 class _Request(pickle.Pickler):
     """Pickles a request: a `Remote` goes in as the worker's handle to its object."""
 
-    def __init__(self, file: io.BytesIO, session: "Session") -> None:
+    def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
         super().__init__(file, protocol=5)
-        self.session = session
+        self.slot = slot
         self.bound = False  # whether it names an object that only the present worker holds
 
     def persistent_id(self, obj: object) -> int | None:
         if type(obj) is not Remote:
             return None
         held = obj._pdfguard
-        if held.session is not self.session:
+        if held.slot is not self.slot:
             raise ValueError("the object belongs to another document")
-        if held.worker is not None:
-            if held.worker != self.session.generation:
+        if held.generation is not None:
+            if held.generation != self.slot.generation:
                 raise Stale(STALE)
             self.bound = True
         return held.handle
@@ -188,18 +193,18 @@ class _Request(pickle.Pickler):
 class _Reply(pickle.Unpickler):
     """Unpickles a reply: a handle comes out as a `Remote` for the object the worker holds under it."""
 
-    def __init__(self, file: io.BytesIO, session: "Session") -> None:
+    def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
         super().__init__(file)
-        self.session = session
+        self.slot = slot
 
     def persistent_load(self, pid: tuple[int, str]) -> Remote:
-        return self.session.holds(*pid)
+        return self.slot.holds(*pid)
 
 
-class Session:
-    """A document read through one worker at a time, which is replaced when it is lost: the worker, the objects
-    the caller holds from it, and the calls on it, which take turns. A `Document` has one for each of its
-    workers."""
+class Slot:
+    """One of a document's `workers`: the place that one worker process after another fills, each replacing
+    the last when it is lost. It holds the present worker, the objects the caller holds from it, and the calls
+    on it, which take turns."""
 
     def __init__(self, source: str | bytes, password: str | None, limits: Limits) -> None:
         self.source = source  # the file's absolute path, or the document itself
@@ -210,14 +215,15 @@ class Session:
         # The most bytes a reply may be: to a call on pypdfium2's API, the result limit; to one on pdfguard's own
         # reader, enough for a page's text, which is bounded by its own limit at 4 bytes a character at most.
         self._result_limit = limits.max_result_mib * MIB
-        self._read_limit = 4 * limits.max_text_chars + MIB
+        self._reader_limit = 4 * limits.max_text_chars + MIB
         self._lock = threading.Lock()
         self._resources = _Resources()
         self._finalizer = weakref.finalize(self, self._resources.close)
-        self.generation = 0  # which worker is the present one: it changes whenever a worker is given up
+        self.generation = 0  # which worker is the present one: it changes whenever a worker is retired
         self._live = 0  # objects of the present worker that the caller still holds
-        self._dropped: deque[tuple[int, int]] = deque()  # (worker, handle) of each Remote collected since the last call
-        self._released: list[int] = []  # handles the present worker has yet to be told are dropped
+        # (generation, handle) of each Remote collected since the last call
+        self._collected: deque[tuple[int, int]] = deque()
+        self._dropped: list[int] = []  # handles the present worker has yet to be told are dropped
 
     def open(self) -> None:
         """Start the worker and have it open the document now, where the first call would otherwise."""
@@ -232,7 +238,7 @@ class Session:
             self._resources.close()
 
     def check(self) -> None:
-        """Raise unless the session can be read through: ValueError once it is closed, RuntimeError in a process
+        """Raise unless the slot can be read through: ValueError once it is closed, RuntimeError in a process
         forked after it was opened."""
         resources = self._resources
         if resources.closed:
@@ -251,8 +257,8 @@ class Session:
     def reading(self, index: int) -> Generator[Callable[..., Any]]:
         """`read(method, *arguments)`, which calls a method of pdfguard's own reader in the worker for the page at
         `index`.
-        Every call through it is made within one time limit and in one worker, and no other call on the session
-        comes between them."""
+        Every request through it is made within one time limit and in one worker, and no other request on the
+        slot comes between them."""
         with self._lock:
             deadline = self._deadline()
             worker = self._worker(deadline)
@@ -284,23 +290,24 @@ class Session:
             return self._request(worker, None, deadline, buffer.getvalue(), self._result_limit)
 
     def methods(self, remote: Remote) -> frozenset[str]:
-        kind = remote._pdfguard.kind
-        known = _METHODS.get(kind)
+        type_name = remote._pdfguard.type_name
+        known = _METHODS.get(type_name)
         if known is None:
-            known = _METHODS[kind] = self.ask("methods", remote)
+            known = _METHODS[type_name] = self.ask("methods", remote)
         return known
 
-    def holds(self, handle: int, kind: str) -> Remote:
+    def holds(self, handle: int, type_name: str) -> Remote:
         """A `Remote` for an object the present worker has come to hold for the caller."""
-        remote = Remote(_Held(self, handle, self.generation, kind))
+        remote = Remote(_Held(self, handle, self.generation, type_name))
         # The finalizer may run at any moment, in any thread: it only leaves a note for the next call.
-        weakref.finalize(remote, self._dropped.append, (self.generation, handle))
+        weakref.finalize(remote, self._collected.append, (self.generation, handle))
         self._live += 1
         return remote
 
-    def shared(self, handle: int, kind: str) -> Remote:
-        """A `Remote` for an object that every worker holds under `handle`, of the type named `kind`."""
-        return Remote(_Held(self, handle, None, kind))
+    def fixed(self, handle: int, type_name: str) -> Remote:
+        """A `Remote` for an object that every worker holds under the fixed handle `handle`, of the type named
+        `type_name`."""
+        return Remote(_Held(self, handle, None, type_name))
 
     def _deadline(self) -> float:
         return time.monotonic() + self.limits.timeout_s
@@ -308,38 +315,38 @@ class Session:
     def _read(self, worker: WorkerProcess, index: int | None, deadline: float, method: str, *arguments: Any) -> Any:
         """What pdfguard's own reader in `worker` gives for the page."""
         buffer = io.BytesIO()
-        reader = self.shared(READER, "pdfguard._worker.Reader")
+        reader = self.fixed(READER, "pdfguard._worker.Reader")
         _Request(buffer, self).dump(("call", reader, method, arguments, {}))
-        return self._request(worker, index, deadline, buffer.getvalue(), self._read_limit)
+        return self._request(worker, index, deadline, buffer.getvalue(), self._reader_limit)
 
     def _worker(self, deadline: float) -> WorkerProcess:
         """A worker with this document open: the one from the last call, or a
         new one if that was lost, has died since, or holds too much to keep."""
         self.check()
         resources = self._resources
-        while self._dropped:
-            generation, handle = self._dropped.popleft()
+        while self._collected:
+            generation, handle = self._collected.popleft()
             if generation == self.generation:
                 self._live -= 1
-                self._released.append(handle)
+                self._dropped.append(handle)
         worker = resources.worker
         # A worker is not recycled from under objects the caller holds.
         if worker is not None and (
             worker.process.poll() is not None or (worker.footprint > self._recycle and self._live == 0)
         ):
-            self._give_up()
+            self._retire()
             worker = None
         if worker is None:
-            worker = resources.worker = started()
+            worker = resources.worker = take_worker()
             try:
                 self._read(worker, None, deadline, "open", self.source, self.password)
             except BaseException:
                 # A worker without the document open can answer nothing else.
-                self._give_up()
+                self._retire()
                 raise
         return worker
 
-    def _give_up(self) -> None:
+    def _retire(self) -> None:
         """End the present worker, if it has not ended, and with it every object the caller holds from it."""
         worker = self._resources.worker
         if worker is not None:
@@ -347,20 +354,20 @@ class Session:
             self._resources.worker = None
         self.generation += 1
         self._live = 0
-        self._released.clear()
+        self._dropped.clear()
 
     def _request(self, worker: WorkerProcess, index: int | None, deadline: float, request: bytes, limit: int) -> Any:
         """What the worker answers to `request`, made for the page at `index`, in at most `limit` bytes: a longer
         answer raises `ResultTooLarge`. A `PdfError` it raises carries the index."""
         # The worker reads the header first and apart: the limit, and the handles the caller has dropped.
-        header = pickle.dumps((limit, self._released))
-        self._released = []
+        header = pickle.dumps((limit, self._dropped))
+        self._dropped = []
         try:
             try:
                 # Past the limit, and a MiB for the error that says so, the worker is broken.
                 reply = worker.request(header + request, deadline, self.limits.memory_mib * MIB, limit + MIB)
             except BaseException:
-                self._give_up()  # request() has ended it
+                self._retire()  # request() has ended it
                 raise
             status, value = _Reply(io.BytesIO(reply), self).load()
             if status == "raise":
