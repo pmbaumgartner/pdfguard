@@ -70,13 +70,31 @@ def test_a_render_stopped_before_it_draws_keeps_nothing(pdf: Pdfs) -> None:
 
 
 def test_a_page_over_the_time_limit_fails_on_time_and_the_rest_reads(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1)) as document:
+    # A spare replaces the lost worker: starting one within the second's limit is not what is tested, and on a
+    # busy machine takes some of it.
+    pdfguard.warm(1)
+    try:
+        with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1)) as document:
+            started = time.monotonic()
+            with pytest.raises(pdfguard.TimedOut) as failure:
+                document.render(0)
+            assert time.monotonic() - started < 2
+            assert failure.value.index == 0
+            assert document.text(1) == "After"
+    finally:
+        pdfguard.warm(0)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="the platform cannot stop a process")
+def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(timeout_s=1)) as document:
+        make = document.pdfium.PdfDocument
+        (worker,) = document.worker_pids
+        os.kill(worker, signal.SIGSTOP)  # it reads no more, and the pipe fills long before the request is sent
         started = time.monotonic()
-        with pytest.raises(pdfguard.TimedOut) as failure:
-            document.render(0)
+        with pytest.raises(pdfguard.TimedOut):
+            make(bytes(2**24))
         assert time.monotonic() - started < 2
-        assert failure.value.index == 0
-        assert document.text(1) == "After"
 
 
 def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> None:
@@ -146,6 +164,39 @@ def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(p
         thread.join(timeout=5)
     assert not any(thread.is_alive() for thread in renders + texts)
     assert len(closed) == len(texts)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="the platform cannot stop a process")
+def test_a_page_waiting_for_a_worker_takes_the_first_one_let_go(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(timeout_s=30), workers=2) as document:
+        (first,) = document.worker_pids
+
+        def through_pdf() -> None:
+            with suppress(pdfguard.Crashed):  # its worker is killed below
+                document.pdf.get_page_size(0)
+
+        os.kill(first, signal.SIGSTOP)
+        # Daemons: a thread that never returns fails the test without holding up the end of the run.
+        held = threading.Thread(target=through_pdf, daemon=True)
+        held.start()
+        time.sleep(0.3)  # the call through `pdf` holding the first worker
+        assert document.text(1) == "Page two of the report"  # through a second
+        _, second = document.worker_pids
+        os.kill(second, signal.SIGSTOP)
+        texts: list[str] = []
+        reads = [threading.Thread(target=lambda: texts.append(document.text(1)), daemon=True) for _ in range(2)]
+        reads[0].start()
+        time.sleep(0.3)  # holding the second worker
+        reads[1].start()
+        time.sleep(0.3)  # waiting, with both workers held
+        os.kill(second, signal.SIGCONT)
+        for thread in reads:
+            thread.join(timeout=5)
+        assert texts == ["Page two of the report"] * 2
+        assert held.is_alive()  # the second read did not wait for the call through `pdf`
+        os.kill(first, signal.SIGKILL)
+        held.join(timeout=5)
+        assert not held.is_alive()
 
 
 def test_a_document_takes_a_spare_worker(pdf: Pdfs) -> None:

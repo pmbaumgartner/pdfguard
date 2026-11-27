@@ -18,15 +18,18 @@ from collections import deque
 from contextlib import suppress
 
 from pdfguard._cap import MemoryCap
-from pdfguard._errors import Crashed, MemoryExceeded, TimedOut
+from pdfguard._errors import Crashed, MemoryExceeded, TimedOut, WorkerLost
 from pdfguard._footprint import footprint
 from pdfguard._wire import Channel
 
-POLL_S = 0.02  # between looks at a busy worker's memory and deadline
+POLL_S = 0.02  # between the watchdog's looks at a busy worker's memory and deadline
+# How long a worker's watchdog thread outlasts its last request. A process with no thread of pdfguard's running
+# forks without Python's warning about threads, as one holding only spares or idle documents then does.
+IDLE_S = 1.0
 
 
 class WorkerProcess:
-    """A running worker and the channel to it."""
+    """A running worker, the channel to it, and the watchdog thread that holds each request to its limits."""
 
     def __init__(self) -> None:
         ours, theirs = multiprocessing.Pipe()
@@ -62,6 +65,11 @@ class WorkerProcess:
             with self.process:  # which closes its standard input and waits for it
                 self.process.kill()
             raise
+        self._watch = threading.Condition()
+        self._limits: tuple[float, int] | None = None  # the deadline and memory limit of the request under watch
+        self._lost: WorkerLost | None = None  # why the watchdog killed the worker
+        self._watching = False  # whether the watchdog thread runs
+        self._ended = False
         _workers.add(self)
 
     def request(
@@ -70,28 +78,28 @@ class WorkerProcess:
         """The worker's reply to `messages`, of at most `reply_limit_bytes`. A
         worker that runs past `deadline`, or holds or is refused more than
         `memory_bytes`, is killed, and raises `TimedOut` or `MemoryExceeded`;
-        one that dies, or whose reply is longer, raises `Crashed`. No worker
-        outlives an exception from here."""
+        one that dies, or whose reply is longer, raises `Crashed`. The limits
+        hold from the first byte sent to the last received, while either side
+        is still writing. No worker outlives an exception from here."""
         over = f"the worker held more than {memory_bytes // 2**20} MiB"
         try:
             try:
                 self.cap.limit(memory_bytes)
+                with self._watch:
+                    self._limits = deadline, memory_bytes
+                    if self._watching:
+                        self._watch.notify()
+                    else:
+                        self._watching = True
+                        threading.Thread(target=self._watchdog, name="pdfguard watchdog", daemon=True).start()
+                # Blocking: a worker the watchdog kills closes the channel, which ends a send or a receive.
                 for message in messages:
                     self.channel.send_bytes(message)
-                # The limits hold for a reply too, however soon it comes.
-                while True:
-                    ready = self.channel.poll(POLL_S)
-                    self.footprint = footprint(self.process.pid)
-                    # A worker refused memory may go on without it, and answer with less than was asked.
-                    if self.footprint > memory_bytes or self.cap.has_refused():
-                        raise MemoryExceeded(over)
-                    if time.monotonic() > deadline:
-                        raise TimedOut("no answer within the time limit")
-                    if ready:
-                        break
                 reply = self.channel.recv_bytes(reply_limit_bytes)
+                self._unwatch()  # the limits hold for a reply too, however soon it comes
             except (EOFError, OSError):
                 # The channel closed under us, or carried a reply over the size limit.
+                self._unwatch()  # a limit the worker passed is why, if it passed one
                 try:
                     status = self.process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
@@ -106,8 +114,47 @@ class WorkerProcess:
             raise
         return reply
 
+    def _unwatch(self) -> None:
+        """Stop watching the request, and raise the limit the worker passed, if it passed one by now."""
+        with self._watch:
+            limits, self._limits = self._limits, None
+            lost = self._lost if limits is None else self._passed(*limits)
+            self._lost = None
+        if lost is not None:
+            raise lost
+
+    def _passed(self, deadline: float, memory_bytes: int) -> WorkerLost | None:
+        """The limit the worker has passed, if any, as the error it raises."""
+        self.footprint = footprint(self.process.pid)
+        # A worker refused memory may go on without it, and answer with less than was asked.
+        if self.footprint > memory_bytes or self.cap.has_refused():
+            return MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
+        if time.monotonic() > deadline:
+            return TimedOut("no answer within the time limit")
+        return None
+
+    def _watchdog(self) -> None:
+        """Kill the worker once it passes a limit of the request under watch, until the worker is ended or no
+        request has come for `IDLE_S`."""
+        with self._watch:
+            while not self._ended:
+                if self._limits is None:
+                    if not self._watch.wait_for(lambda: self._limits is not None or self._ended, IDLE_S):
+                        break
+                    continue
+                lost = self._passed(*self._limits)
+                if lost is None:
+                    self._watch.wait(POLL_S)
+                    continue
+                self._limits, self._lost = None, lost
+                self.process.kill()
+            self._watching = False
+
     def kill(self) -> None:
         """End the worker now; a second call does nothing. The worker holds nothing that needs a clean exit."""
+        with self._watch:
+            self._ended = True
+            self._watch.notify()
         try:
             self.process.kill()
             self.process.wait()

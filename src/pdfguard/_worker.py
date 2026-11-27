@@ -32,7 +32,7 @@ import sys
 import threading
 import types
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
 
@@ -175,23 +175,12 @@ def iterate(target: Iterable[Any]) -> Iterator[Any]:
     return target if isinstance(target, types.GeneratorType) else (item for item in target)
 
 
-def methods(target: object) -> frozenset[str]:
-    """The names that are methods of every object of `target`'s type, which the
-    calling process can then call without first asking what they are. A class
-    is no method: reading one gives the class."""
-    kind = type(target)
-    return frozenset(
-        name for name in dir(kind) if callable(value := getattr(kind, name, None)) and not isinstance(value, type)
-    )
-
-
 # What a request can do with an object: what the calling process asks of a `Remote` for it, an attribute read
 # or set, a call, or what Python's own syntax does with it (`len(a)`, `a[b]`, `for b in a`).
 OPERATIONS: dict[str, Callable[..., Any]] = {
     "get": getattr,
     "set": setattr,
     "call": call,
-    "methods": methods,
     "bool": bool,
     "len": len,
     "iter": iterate,
@@ -288,12 +277,9 @@ class Server:
             op, *arguments = Request(stream, self.objects, buffers).load()
             return self.gives(OPERATIONS[op](*arguments), limit)
         except pdfium.PdfiumError as error:
-            reply = raises(Damaged(str(error)))
+            return raises(Damaged(str(error)), limit)
         except Exception as error:
-            reply = raises(error)
-        if len(reply) > limit:
-            return raises(ResultTooLarge(f"the error is {len(reply)} bytes when copied, over the limit of {limit}"))
-        return reply
+            return raises(error, limit)
 
     def gives(self, result: Any, limit: int) -> memoryview:
         """The reply that gives `result`, in at most `limit` bytes."""
@@ -320,14 +306,25 @@ class Server:
             del self.objects[handle]
 
 
-def raises(error: Exception) -> bytes:
-    """The reply that raises `error` in the calling process: as itself, unless it is pypdfium2's, or carries
-    something of pypdfium2's, which would have pypdfium2 imported there to be unpickled."""
-    buffer = io.BytesIO()
-    with suppress(Exception):
-        ErrorCopy(buffer).dump(("raise", error))
-        return buffer.getvalue()
-    return pickle.dumps(("raise", RuntimeError(f"{type(error).__qualname__}: {error}")))
+def raises(error: Exception, limit: int) -> bytes | memoryview:
+    """The reply that raises `error` in the calling process, in at most `limit` bytes: as itself, unless it is
+    pypdfium2's, or carries something of pypdfium2's, which would have pypdfium2 imported there to be unpickled.
+    An error over the limit fails as it is pickled, as a result does, and raises `ResultTooLarge` instead."""
+    try:
+        try:
+            return pickled_error(ErrorCopy, error, limit)
+        except ResultTooLarge:
+            raise
+        except Exception:
+            return pickled_error(pickle.Pickler, RuntimeError(f"{type(error).__qualname__}: {error}"), limit)
+    except ResultTooLarge:
+        return pickle.dumps(("raise", ResultTooLarge(f"the error is over the limit of {limit} bytes when copied")))
+
+
+def pickled_error(pickler: type[pickle.Pickler], error: Exception, limit: int) -> memoryview:
+    buffer = Bounded(limit)
+    pickler(buffer).dump(("raise", error))
+    return buffer.getbuffer()
 
 
 def find_fonts() -> None:

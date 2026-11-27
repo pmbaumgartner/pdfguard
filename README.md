@@ -114,8 +114,9 @@ pdfguard.open(path, limits=pdfguard.Limits(timeout_s=5, memory_mib=512))
 | `max_text_chars` | 1,000,000  | `document.text` raises `TextTooLong`.                                           |
 | `max_result_mib` | 64         | A call on pypdfium2's API raises `ResultTooLarge`. The worker stays.            |
 
-- The time limit covers one call, including starting a new worker and reopening the document when the call needs
-  them.
+- The time limit covers one call, from when its worker is free for it to when the last byte of the answer has
+  arrived, including starting a new worker and reopening the document when the call needs them. Time spent
+  waiting for another thread's call on the same worker is not counted.
 - Memory is what the system charges the process with: the physical footprint on macOS, resident plus swapped
   memory on Linux, the commit charge on Windows. Windows itself refuses the worker any memory past the limit. On
   macOS and Linux, memory is sampled every 20 ms, so a worker can pass the limit by what it allocates in that time
@@ -159,7 +160,8 @@ Where this differs from pypdfium2 in your own process:
 - A `WorkerLost` takes the worker's objects with it: every page, text page or bitmap you held from it raises
   `Stale`. `document.pdf`, `document.pdfium`, `document.text` and `document.render` go on working, in a new
   worker that has opened the document again, without the changes you had made to it in memory.
-- Each call has the time limit to itself, so a page read in three calls may take three times `timeout_s`.
+- Each call has the time limit to itself, so a page read in three calls may take three times `timeout_s`. A
+  method call is two: reading the method, then calling it.
 - A worker is not recycled (`recycle_mib`) while you hold objects from it. Let pages go when you are done with
   them.
 - `isinstance(page, pypdfium2.PdfPage)` is false. `isinstance(page, pdfguard.Remote)` is true, and is false of
@@ -205,7 +207,8 @@ worker without holding the interpreter lock.
   closing it there leaves the parent's worker alone: open the file again in the child.
 
 In a container, bitmaps need room in `/dev/shm`, which Docker limits to 64 MB unless told otherwise
-(`--shm-size`). An `"rgb"` bitmap of the default `max_pixels` is 48 MB.
+(`--shm-size`). An `"rgb"` bitmap of the default `max_pixels` is 48 MB. A render that finds no room there
+raises `OSError`, and the document reads on.
 
 ## Development
 

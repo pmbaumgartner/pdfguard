@@ -1,8 +1,8 @@
 # How pdfguard works
 
 pdfguard has two sides: the **calling process**, which never imports pypdfium2, and **worker processes**, which
-are the only place PDFium runs. They talk over a pipe, one pickled request and reply at a time, and the calling
-process watches each request for its deadline and its memory.
+are the only place PDFium runs. They talk over a pipe, one pickled request and reply at a time, and a watchdog
+thread in the calling process watches each request for its deadline and its memory.
 
 ## The files
 
@@ -10,7 +10,7 @@ process watches each request for its deadline and its memory.
 src/pdfguard/
 ├── __init__.py     # the public names; open = Document
 ├── _document.py    # Document and Bitmap: what the caller holds
-├── _slot.py        # Limits, Slot (one of workers=: the place one worker after another fills), Remote
+├── _slot.py        # Limits; Slot, one per worker a document may run, refilled when its worker is lost; Remote
 ├── _process.py     # WorkerProcess (start, request, kill), the spare workers that warm() keeps
 ├── _worker.py      # the worker's main: Server answers requests, Reader opens, draws and reads text
 ├── _wire.py        # what both sides share: the channel type, the fixed handles, bytes per pixel
@@ -37,11 +37,12 @@ flowchart LR
     Reader -.->|"draws into"| shm
 ```
 
-- **Document** picks a free Slot, checks arguments and works out sizes for a bitmap. It holds no worker itself.
+- **Document** picks a Slot that no call holds, checks arguments and works out sizes for a bitmap. It holds no
+  worker itself.
 - **Slot** owns one worker at a time. It replaces a worker that is lost and gives each call its deadline. It
   also tracks which objects the caller holds from the present worker.
-- **WorkerProcess** sends one request and waits for the reply. It kills the worker if the worker passes a limit
-  or dies.
+- **WorkerProcess** sends one request and waits for the reply, while its watchdog kills the worker if the worker
+  passes a limit. A worker that dies fails the request too.
 - **Server** (in the worker) turns a request into an operation on a held object and pickles what comes of it.
 
 ## One call, end to end
@@ -50,15 +51,16 @@ flowchart LR
 
 ```text
 Document.text(index)
-  _free_slot()                            # first free Slot, or a new one while there are fewer than workers=
-  Slot.reading(index)                     # takes the slot lock; one deadline for the whole call
+  _free_slot()                            # holds the first Slot no call holds, or a new one while there are fewer than workers=
+  Slot.reading(index)                     # one deadline for the whole call, from here
     _worker(deadline)                     # the last worker, or a replacement (see "Replacing a worker")
       take_worker()                       # a spare from warm(), or a new WorkerProcess
       _read("open", source, password)     # a new worker opens the document first, under the same deadline
-  read("text", index, max_text_chars)
+  read("text", index, max_text_chars)     # read is what Slot.reading yields: _read, bound to this worker and deadline
     _read → _Request pickles ("call", <Reader handle>, "text", args, {})
     _request
       header = (reply limit, handles the caller has dropped, sizes of the buffers that follow)
+                                          # reply limit: 4 × max_text_chars + 1 MiB for the Reader, max_result_mib for pdf
       WorkerProcess.request([header + request, *chunks of the buffers], deadline, memory_mib, reply limit + 1 MiB)
       _Reply unpickles the reply → returns the value, or raises the error with error.index = index
 ```
@@ -67,7 +69,7 @@ In the worker:
 
 ```text
 serve(channel)
-  find_fonts()                            # only if no request is waiting yet, i.e. a spare from warm()
+  find_fonts()                            # only if no request is waiting yet, which is usually a spare from warm()
   loop: Server.answer(channel)
     read the header: receive the buffers that follow, delete the dropped handles
     Request unpickles (op, *arguments)    # a handle comes out as the object it names
@@ -77,66 +79,92 @@ serve(channel)
     reply longer than the limit → ResultTooLarge, and the new handles are let go
 ```
 
-A document given as `bytes` goes to each new worker as a `pickle.PickleBuffer`, which `_Request.persistent_id`
-sends after the request, straight from `Slot.source`, in messages of at most `CHUNK` (1 MiB). The worker gathers
-them into one `ctypes` array it allocates up front, and PDFium opens the document in place there. Neither side
-copies it, and the worker's footprint counts it once. (Receiving it as one message would not do: on Python 3.13,
+A document given as `bytes` goes to each new worker without being copied on either side:
+
+1. `Slot._worker` wraps `Slot.source` in a `pickle.PickleBuffer`. `_Request.persistent_id` pickles only its
+   place in the request and sets the bytes aside, and the header lists their size.
+2. `_request` sends the request, then the bytes straight from `Slot.source`, in messages of at most `CHUNK` (1 MiB).
+3. The worker allocates one `ctypes` array of that size up front, receives the messages into it, and PDFium opens
+   the document in place there. The worker's footprint counts it once.
+ (Receiving it as one message would not do: on Python 3.13,
 `Connection.recv_bytes` holds a second copy as it reads, and macOS goes on charging the worker for it.)
 
 ## Holding a request to its limits
 
-`WorkerProcess.request` is the only place a limit stops a worker:
+`WorkerProcess.request` and its watchdog are the only place a limit stops a worker. The limits hold from the
+first byte sent to the last byte received, so a worker that stops reading the request, or stops writing its
+reply, is stopped on time too:
 
 ```text
-request(message, deadline, memory_bytes, reply_limit)
+request(messages, deadline, memory_bytes, reply_limit)
   cap.limit(memory_bytes)
-  send message
-  every 20 ms until a reply is ready
-    if footprint(pid) > memory_bytes or cap.has_refused(): kill, raise MemoryExceeded
-    if now > deadline:                                    kill, raise TimedOut
-  receive at most reply_limit bytes
+  watch (deadline, memory_bytes)          # starts the watchdog thread if it is not running
+  send messages, then receive at most reply_limit bytes, blocking
+  unwatch: the limit the watchdog found passed, or one passed by now → raise it
   if the pipe closed or the reply was too long
-    kill, raise MemoryExceeded if cap.has_refused(), else Crashed (with the signal or exit status)
+    raise MemoryExceeded if cap.has_refused(), else Crashed (with the signal or exit status)
+  any exception: kill
+
+_watchdog, every 20 ms while a request is watched
+  if footprint(pid) > memory_bytes or cap.has_refused(): record MemoryExceeded, kill
+  if now > deadline:                                    record TimedOut, kill
+                                          # the killed worker closes the pipe, which ends a blocked send or receive
 ```
 
-On Windows, each worker is in a job object of its own (`MemoryCap`), whose per-process memory limit is
-`memory_mib`. The kernel fails any allocation past it, so sampling can't miss memory allocated and freed between
-two samples. The worker may crash, raise `MemoryError`, or carry on without the memory. PDFium sometimes skips what
-it could not allocate and draws the rest. So the job also posts a message to a completion port, and `has_refused()`
-drains it: whatever the worker did, the call raises `MemoryExceeded`. The limit is set at the first request,
-not when the worker starts, because a spare from `warm()` has no document, and so no limits, yet. The job is
-also set to kill its worker when its last handle closes, so a worker can't outlive the calling process however
-that process ends. On macOS and
-Linux, `MemoryCap` does nothing. An unprivileged process can't give its child a cgroup there.
+The last look, at `unwatch`, is what holds a reply that comes before the first sample to the limits. The
+watchdog thread ends with its worker, or once no request has come for a second (`IDLE_S`), so that a process
+holding only spares or idle documents has no thread of pdfguard's when it forks.
+
+The deadline starts once the call holds its Slot. Time spent waiting for another thread's call on the same Slot
+is not counted.
+
+**On Windows**, each worker is in a job object of its own (`MemoryCap`), whose per-process memory limit is
+`memory_mib`. The kernel fails any allocation past it, so the limit holds even for memory allocated and freed
+between two samples.
+
+A refused allocation doesn't reliably stop the worker. It may crash, raise `MemoryError`, or carry on: PDFium
+sometimes skips what it could not allocate and draws the rest of the page. So pdfguard doesn't rely on what the
+worker does. The job posts a message to a completion port at each refusal, `has_refused()` drains the port, and
+any refusal makes the call raise `MemoryExceeded`, even if the worker went on to send a reply.
+
+The limit is set at the first request, not when the worker starts, because a spare from `warm()` has no document,
+and so no limits, yet. The job also kills its worker when its last handle closes, so a worker can't outlive the
+calling process however that process ends.
+
+**On macOS and Linux**, `MemoryCap` does nothing (an unprivileged process can't give its child a cgroup there).
+Sampling the footprint every 20 ms is the only memory limit, so a worker can pass it by whatever it allocates
+between two samples.
 
 Every exception that leaves `request` kills the worker first, so a worker never outlives a failed call.
-`Slot._request` then calls `_retire()`, which raises the slot's `generation`, and the next call starts a
-new worker. TimedOut, MemoryExceeded and Crashed are the three `WorkerLost` errors.
+`Slot._request` then calls `_retire()`, which raises the slot's `generation` once per worker (a Slot between
+workers has none to retire), and the next call starts a new worker. TimedOut, MemoryExceeded and Crashed are the three `WorkerLost` errors.
 
 Three other limits are enforced by size, not by stopping the worker:
 
 | Limit            | Where it is checked                                                         |
 | ---------------- | --------------------------------------------------------------------------- |
-| `max_result_mib` | The worker stops pickling its reply once it passes the limit in the header.  |
+| `max_result_mib` | A call through `pdf` or `pdfium` sends it as the header's reply limit. The worker stops pickling a reply once it passes that limit. |
 | `max_text_chars` | `Reader.text` counts characters before it extracts any.                     |
 | `max_pixels`     | `_pixels()` in the calling process scales the bitmap down before asking.    |
 
-The calling process also reads replies with a cap 1 MiB over the limit. A worker that sends more than that is
-treated as broken (`Crashed`).
+`text` and `render` go to pdfguard's own Reader, whose replies are bounded by `max_text_chars` instead:
+their reply limit is 4 bytes a character plus 1 MiB. Whichever the limit, the calling process reads at most 1 MiB
+past it (room for the `ResultTooLarge` error). A worker that sends more than that is treated as broken
+(`Crashed`).
 
 ## Bitmaps through shared memory
 
-A render is two requests to the Reader under one lock and one deadline, so the page cannot change between them:
+A render is two requests to the Reader while the call holds the Slot, under one deadline. No other call on the slot, such as
+one through `pdf` that resizes or deletes the page, can come between them:
 
 ```mermaid
 sequenceDiagram
     participant D as Document.render
-    participant S as Slot
     participant W as worker (Reader)
     D->>W: page_size(index)
     W-->>D: (width_pt, height_pt), from the page dictionary
     D->>D: _pixels(): scale, then fit max_pixels
-    D->>D: a new SharedMemory of size bytes
+    D->>D: a new SharedMemory of size bytes (on Linux, posix_fallocate its room)
     D->>D: _whiten(): fill with 0xFF
     D->>W: render(index, width, height, color, segment name)
     W->>W: FPDFBitmap_CreateEx over the segment, packed rows
@@ -149,6 +177,11 @@ The worker draws straight into the caller's memory, so the pixels never go throu
 is white before each render, `partial=True` can still read the segment after a `WorkerLost`: if any byte is not
 white, it returns what had been drawn, with `complete=False`. Each render has a segment of its own, released
 when it returns, so an open document holds no room in `/dev/shm` between renders.
+
+On Linux, `/dev/shm` is tmpfs, which finds room for a page only when it is first written, and a write that finds
+none is a SIGBUS in the process that made it, the caller's own when it whitens the segment. So the room for every
+page is taken with `posix_fallocate` before the segment is touched: a full `/dev/shm` raises `OSError` from
+`render`, and the document reads on.
 
 ## Remote objects and handles
 
@@ -168,18 +201,21 @@ modules, generators, bound methods, and anything from `pypdfium2` or `ctypes`. E
 `_Reply.persistent_load` turns each handle into a `Remote`:
 
 ```text
-Remote._pdfguard = _Held(slot, handle, generation or None, type_name)
+Remote._pdfguard = _Held(slot, handle, generation, type_name)   # generation is None for a fixed handle
 
-remote.attr      → "methods" of its type (asked once per type name, cached), then "call" or "get"
+remote.attr      → "get"; a method comes back as a Remote for the bound method, held by that worker
+remote.attr = x  → "set"
 remote(...)      → "call"
 len, bool, iter, next, [], [] =, del [] → the matching op
+with remote:     → "call" __enter__ / __exit__
 ```
 
 Arguments are pickled the same way in reverse: `_Request.persistent_id` sends a Remote as its handle. That
 handle is checked against the present `generation` first. A Remote from a replaced worker raises `Stale` before
 anything is sent.
 
-The caller lets go of handles lazily. A `weakref.finalize` on each Remote only appends `(generation, handle)` to
+The caller lets go of handles lazily, because a finalizer can run at any moment, in any thread, even while
+another request holds the pipe. So a `weakref.finalize` on each Remote only appends `(generation, handle)` to
 `_collected`. The next call moves the entries for the present worker to `_dropped`, which the next request's
 header carries, and the worker deletes them before it answers. `Slot._live` counts the Remotes still held, which
 is what keeps a worker from being recycled out from under them.
@@ -196,7 +232,7 @@ _worker(deadline)
     _retire()                       # kill it; generation += 1; every held Remote is now Stale
   if there is no worker
     take_worker()                   # a spare from warm(), or a new process
-    open the document in it         # failure here retires the worker too
+    open the document in it         # failure here retires the worker too: it has no document open
 ```
 
 Starting a worker (`WorkerProcess.__init__`) runs `python -P -m pdfguard._worker FD`, passing one end of a
@@ -210,19 +246,27 @@ starts another in its place. `atexit` calls `warm(0)`.
 
 ## Several workers for one document
 
+Every call holds its Slot while it runs, and there is one account of which Slots are held: each Slot's `held`,
+read and set only under the document's Condition, which every Slot shares. `text` and `render` take any Slot
+through `_free_slot()`. A call through `pdf` or `pdfium` always goes to the first Slot, and waits in
+`Slot._holding()` for that one:
+
 ```text
-Document._free_slot()               # under a Condition
+Document._free_slot()               # under the Condition
   loop
-    the first Slot in list order that no thread is using, and no call through `pdf` holds
+    the first Slot in list order that no call holds
     or, if there is none and there are fewer than workers=, a new Slot (its worker starts on first use)
-    or the first Slot that no thread is using, behind the call through `pdf`
     or wait to be notified
+Slot.release()                      # notify_all: some wait for this Slot, others for any
 ```
+
+A read waiting for a Slot is never parked behind one held call while another Slot is let go.
 
 Searching in list order means a single thread always gets the first Slot. That is the one behind
 `document.pdf`, so a single-threaded caller sees the changes it made through `pdf`. Every Slot has its own
-worker, lock, generation and limits. `Document.close()` refuses every Slot under the Condition before it waits for
-any call to end, so a thread that has a Slot but has not yet read through it finds the document closed.
+worker and generation, and each worker gets the full limits. `Document.close()` refuses every Slot under the
+Condition, and wakes every thread waiting on it, before it waits for any call to end, so a thread that has a Slot
+but has not yet read through it finds the document closed.
 
 ## Errors across the pipe
 

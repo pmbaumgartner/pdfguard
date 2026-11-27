@@ -84,6 +84,22 @@ def test_pages_added_through_pypdfium2_are_the_documents(pdf: Pdfs) -> None:
         assert document.text(3) == ""
 
 
+def test_an_attribute_reads_as_the_worker_has_it_even_set_over_a_method(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report")) as document:
+        label = document.pdf.get_page_label
+        document.pdf.get_page_label = "set over the method"  # ty: ignore[invalid-assignment]
+        assert document.pdf.get_page_label == "set over the method"
+        assert label(1) == "ii"
+
+
+def test_an_error_over_the_result_limit_fails_and_the_worker_stays(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(max_result_mib=1)) as document:
+        worker = document.worker_pids
+        with pytest.raises(pdfguard.ResultTooLarge):
+            getattr(document.pdfium, "x" * 2**21)  # an AttributeError that names it
+        assert document.worker_pids == worker
+
+
 def test_a_result_over_the_limit_fails_and_the_worker_stays(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("wordy"), limits=pdfguard.Limits(max_result_mib=1)) as document:
         page = document.pdf[0]

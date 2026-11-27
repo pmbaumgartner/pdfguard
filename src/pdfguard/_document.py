@@ -7,6 +7,7 @@ import ctypes
 import math
 import operator
 import os
+import sys
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -105,11 +106,11 @@ class Document:
             with open(source, "rb"):
                 pass
         self._workers = workers
-        self._first = Slot(source, password, limits or Limits())  # `pdf`'s
+        # Notified whenever a slot is let go: the one account of which slots calls hold, for every slot.
+        self._turn = threading.Condition()
+        self._first = Slot(source, password, limits or Limits(), self._turn)  # `pdf`'s
         # A slot for each worker, the first first: the others are made when `text` or `render` first needs them.
         self._slots = [self._first]
-        self._busy: set[Slot] = set()  # those a thread is reading through
-        self._turn = threading.Condition()
         try:
             self._first.open()
         except BaseException:
@@ -183,6 +184,11 @@ class Document:
             # the document is open.
             segment = SharedMemory(create=True, size=size)
             try:
+                if sys.platform == "linux":
+                    # tmpfs finds a page room when it is first written, and a write that finds none in /dev/shm is a
+                    # SIGBUS, in whichever process made it: take the room for every page now, or raise OSError.
+                    # `_fd`, the segment's descriptor, is CPython's own, and has no type in typeshed.
+                    os.posix_fallocate(cast("Any", segment)._fd, 0, size)
                 pixels = segment.buf
                 assert pixels is not None  # None only once the segment is closed
                 # White, for the worker to draw on: it may be stopped before it draws anything.
@@ -232,33 +238,25 @@ class Document:
 
     @contextmanager
     def _free_slot(self) -> Generator[Slot]:
-        """A slot to read a page through, which no other thread reads through meanwhile: the first that is
-        free, so that a caller with one thread sees what it changed through `pdf`, or a new one, of which there
-        come to be as many as are needed at once, up to `workers`.
-
-        A call through `pdf` holds the first slot without taking it here, so a slot it holds is passed over
-        while another can be had, and waited for only when none can."""
+        """A slot to read a page through, held for this call alone: the first that no call holds, so that a
+        caller with one thread sees what it changed through `pdf`, or a new one, of which there come to be as
+        many as are needed at once, up to `workers`; or, when there can be no other, the first to be let go."""
         with self._turn:
             while True:
                 self._first.check()  # each time round: the document may have been closed while this thread waited
-                free = [slot for slot in self._slots if slot not in self._busy]
-                slot = next((slot for slot in free if not slot.busy), None)
+                slot = next((slot for slot in self._slots if not slot.held), None)
                 if slot is None and len(self._slots) < self._workers:
                     # It starts its worker in the call that first reads through it, within that call's time limit.
-                    slot = Slot(self._first.source, self._first.password, self._first.limits)
+                    slot = Slot(self._first.source, self._first.password, self._first.limits, self._turn)
                     self._slots.append(slot)
-                if slot is None and free:
-                    slot = free[0]  # its turn comes when the call through `pdf` ends
                 if slot is not None:
                     break
                 self._turn.wait()
-            self._busy.add(slot)
+            slot.held = True
         try:
             yield slot
         finally:
-            with self._turn:
-                self._busy.remove(slot)
-                self._turn.notify()
+            slot.release()
 
 
 def _whiten(pixels: memoryview, size: int) -> None:
