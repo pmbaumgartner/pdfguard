@@ -49,13 +49,9 @@ def test_a_page_over_the_memory_limit_fails_and_the_rest_reads(pdf: Pdfs, name: 
 
 def test_a_render_stopped_by_a_limit_keeps_what_was_drawn(pdf: Pdfs) -> None:
     # The band is drawn at once, and the images below it take seconds.
-    with (
-        pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=2)) as document,
-        pytest.raises(pdfguard.Timeout) as failure,
-    ):
-        document.guard.render(0)
-    partial = failure.value.partial
-    assert partial is not None
+    with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=2)) as document:
+        partial = document.guard.render(0, partial=True)
+    assert not partial.complete
     assert (partial.width, partial.height, partial.color) == (612, 792, "gray")
     assert partial.data[10 * 612 + 300] == 0  # the band
     assert partial.data[100 * 612 + 600] == 255  # the margin beside the images, where nothing is drawn
@@ -64,9 +60,8 @@ def test_a_render_stopped_by_a_limit_keeps_what_was_drawn(pdf: Pdfs) -> None:
 def test_a_render_stopped_before_it_draws_keeps_nothing_not_even_the_page_before(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("explosive"), limits=pdfguard.Limits(memory_mib=256)) as document:
         assert min(document.guard.render(0).data) == 0  # its text, in the memory the next bitmap is drawn in
-        with pytest.raises(pdfguard.MemoryExceeded) as failure:
-            document.guard.render(1)  # stopped while the page loads
-    assert failure.value.partial is None
+        with pytest.raises(pdfguard.MemoryExceeded):
+            document.guard.render(1, partial=True)  # stopped while the page loads
 
 
 def test_opening_a_document_loads_no_page(pdf: Pdfs) -> None:
@@ -106,8 +101,6 @@ def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> N
         assert isinstance(failure, pdfguard.Crashed)
         # Windows has no signals: os.kill ends the process with the signal's number as its exit status.
         assert (f"exited with status {int(STOP)}" if sys.platform == "win32" else "SIGKILL") in str(failure)
-        assert failure.partial is not None
-        assert failure.partial.data[10 * 612 + 300] == 0  # the band, drawn before the worker died
         assert document.guard.text(1) == "After"
 
 

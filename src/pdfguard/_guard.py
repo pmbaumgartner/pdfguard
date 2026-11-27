@@ -76,16 +76,11 @@ class Limits:
 class PdfError(Exception):
     """A document or page that could not be read. `page` is the page's index,
     or None when the failure is the document's, or came of a call on
-    pypdfium2's own API.
-
-    `partial` is what a `render` had drawn of the page when its worker was
-    stopped or died, on white, as large as the bitmap would have been. It is
-    None when nothing had been drawn, and from every other failure."""
+    pypdfium2's own API."""
 
     def __init__(self, detail: str, page: int | None = None) -> None:
         super().__init__(detail)
         self.page = page
-        self.partial: Bitmap | None = None
 
 
 class Timeout(PdfError):
@@ -130,12 +125,16 @@ class Bitmap:
     """A page drawn on white: `height` rows of `width` pixels, top row first,
     with no padding between rows. A "gray" pixel is one byte; an "rgb" pixel is
     three, red first. `to_pil` and `to_numpy` are pypdfium2's bitmap's, and
-    need Pillow and numpy."""
+    need Pillow and numpy.
+
+    `complete` is False only for what a `render(..., partial=True)` had drawn
+    when its worker was stopped or died."""
 
     width: int
     height: int
     color: Color
     data: bytes = field(repr=False)
+    complete: bool = True
 
     def to_pil(self) -> "Image.Image":
         """The bitmap as a Pillow image, in mode "L" or "RGB"."""
@@ -311,6 +310,7 @@ class Guard:
         long_edge: int | None = None,
         color: Color = "gray",
         draft: bool = False,
+        partial: bool = False,
     ) -> Bitmap:
         """The page as a bitmap, at `dpi` pixels per inch or with its longer edge
         `long_edge` pixels; 72 dpi if neither is given. A bitmap that would pass
@@ -322,8 +322,10 @@ class Guard:
         marks can then be drawn within the limits. It leaves the page as it was
         for every later call.
 
-        A render whose worker is stopped or dies (`Timeout`, `MemoryExceeded`,
-        `Crashed`) gives what had been drawn by then as the error's `partial`."""
+        With `partial`, a render whose worker is stopped or dies (`Timeout`,
+        `MemoryExceeded`, `Crashed`) once something is drawn gives what had been
+        drawn by then, on white, as a bitmap whose `complete` is False, instead of
+        raising."""
         if dpi is not None and long_edge is not None:
             raise ValueError("give dpi or long_edge, not both")
         if dpi is not None and not dpi > 0:
@@ -334,7 +336,7 @@ class Guard:
             raise ValueError(f"color must be one of {sorted(CHANNELS)}")
         index = operator.index(index)
         with self._document._reading() as session:
-            return session.render(index, dpi, long_edge, color, draft)
+            return session.render(index, dpi, long_edge, color, draft, partial)
 
 
 class _Session:
@@ -395,7 +397,9 @@ class _Session:
             worker = self._worker(deadline)
             return self._read(worker, index, deadline, "text", index, self.limits.max_text_chars)
 
-    def render(self, index: int, dpi: float | None, long_edge: int | None, color: Color, draft: bool) -> Bitmap:
+    def render(
+        self, index: int, dpi: float | None, long_edge: int | None, color: Color, draft: bool, partial: bool
+    ) -> Bitmap:
         with self._lock:
             deadline = self._deadline()
             # One worker for both steps: the page is not opened again between them.
@@ -413,11 +417,14 @@ class _Session:
             _whiten(pixels, size)
             try:
                 self._read(worker, index, deadline, "render", index, width, height, color, segment.name, draft)
-            except (Timeout, MemoryExceeded, Crashed) as error:
+            except (Timeout, MemoryExceeded, Crashed):
+                if not partial:
+                    raise
                 # The worker is gone, and what it drew stays.
                 drawn = bytes(pixels[:size])
-                error.partial = None if drawn.count(WHITE) == size else Bitmap(width, height, color, drawn)
-                raise
+                if drawn.count(WHITE) == size:
+                    raise
+                return Bitmap(width, height, color, drawn, complete=False)
             return Bitmap(width, height, color, bytes(pixels[:size]))
 
     def ask(self, op: str, *arguments: Any) -> Any:

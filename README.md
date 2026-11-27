@@ -50,10 +50,10 @@ A page that passes a limit only while it is drawn can still give a picture, in t
   where in full it never finishes. Most pages come out the same: of 210 everyday pages, 186 drafts were the
   full drawing pixel for pixel, and the worst differed in 217 pixels. The page is left as it was for every
   later call.
-- When `render` ends because its worker was stopped or died (`Timeout`, `MemoryExceeded`, `Crashed`), the
-  error's `partial` is what PDFium had drawn by then, on white, as a `Bitmap` as large as the one that
-  would have come back. It is `None` when nothing had been drawn, as for a page stopped inside the decoding
-  of one large image, and from every other failure.
+- `render(index, ..., partial=True)`, when its worker is stopped or dies while drawing (`Timeout`,
+  `MemoryExceeded`, `Crashed`), gives back what PDFium had drawn by then, on white, as a `Bitmap` as large as
+  the one asked for, whose `complete` is false. It raises as usual when nothing had been drawn, as for a page
+  stopped inside the decoding of one large image, and for every other failure.
 
 pdfguard does not fall back on these by itself: the default is PDFium's exact picture, and each attempt is a
 call of its own, under the limits. To try them in turn:
@@ -61,11 +61,9 @@ call of its own, under the limits. To try them in turn:
 ```python
 try:
     bitmap = document.guard.render(index, long_edge=1024)
-except pdfguard.PdfError as first:
-    try:
-        bitmap = document.guard.render(index, long_edge=256, draft=True)
-    except pdfguard.PdfError as second:
-        bitmap = second.partial or first.partial  # None when nothing reached the bitmap
+except pdfguard.PdfError:
+    # Stopped again, it gives what it had drawn, with bitmap.complete false.
+    bitmap = document.guard.render(index, long_edge=256, draft=True, partial=True)
 ```
 
 A page's text needs neither: it reads even where drawing fails.
@@ -158,8 +156,7 @@ resident and swapped memory on Linux, the commit charge on Windows.
 ## Errors
 
 All are subclasses of `PdfError`. From `document.guard.text` and `document.guard.render` they carry the index
-of the page as `page`; from anything else `page` is `None`. From a `document.guard.render` whose worker was
-stopped or died they carry what had been drawn as `partial`, a `Bitmap`; otherwise `partial` is `None`.
+of the page as `page`; from anything else `page` is `None`.
 
 - `Timeout`, `MemoryExceeded`: a limit was passed.
 - `Crashed`: the worker died, which is what a crash in PDFium looks like from here.
@@ -200,7 +197,7 @@ On an 8 GB Apple M1:
   sends back. pdfguard keeps a costly or crashing file from taking your process with it, and does nothing
   against a file made to exploit PDFium.
 - A way to read a page whose content passes the limits just to load. That page is lost, text and picture
-  both. A page that is only too expensive to draw has `draft=True` and the error's `partial`.
+  both. A page that is only too expensive to draw has `draft=True` and `partial=True`.
 - Usable across `os.fork()`. A document raises `RuntimeError` in a process forked after it was opened,
   and closing it there leaves the parent's worker alone: open the file again in the child.
 
