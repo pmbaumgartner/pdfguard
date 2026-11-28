@@ -4,6 +4,34 @@ pdfguard has two sides: the **calling process**, which never imports pypdfium2, 
 are the only place PDFium runs. They talk over a pipe, one pickled request and reply at a time, and a watchdog
 thread in the calling process watches each request for its deadline and its memory.
 
+## Why it is built this way
+
+PDFium can hang on a bad file, take memory without end, or crash, and the only sure way to stop it is to kill the
+process it runs in. The rest follows from that:
+
+1. **Only a worker loads PDFium**, so nothing it sends back may need pypdfium2 to be unpickled.
+2. **A worker is disposable.** Another can be given the document at any call, so what the caller keeps either
+   outlives a worker (a page's index, a `Bitmap`'s bytes, `document.pdf`) or raises `Stale`.
+3. **One place stops a worker for its deadline or its memory:** `WorkerProcess.request` and its watchdog. Every
+   exception that leaves it has killed the worker first.
+4. **A call has one worker and one deadline.** No other call's request reaches that worker until the call ends.
+5. **Nothing is retried.** A lost worker fails its call, and the next call starts another.
+
+## The words
+
+| Word       | What it means here                                                                                      |
+| ---------- | ------------------------------------------------------------------------------------------------------- |
+| call       | One thing the caller does: `Document.text`, `Document.render`, or one operation on a `Remote`.          |
+| request    | One message to a worker and its reply. A call makes one to three: `open` in a new worker, then its own. |
+| Slot       | A place for one of a document's workers. Workers come and go, and the Slot stays.                       |
+| claim      | A call's hold on a Slot while it runs, so that the calls on one Slot take turns.                        |
+| handle     | The integer a worker keeps an object under, by which the calling process names it.                      |
+| generation | Which of a Slot's workers is the present one. A `Remote` from an earlier one is `Stale`.                |
+| lost       | A worker ended by a request: it passed a limit, died, or sent an unreadable reply. The call fails.      |
+| recycled   | A worker replaced as a call starts, because it holds more than `recycle_mib`. No call fails.            |
+| retired    | What a Slot does to a worker it will not use again: ends it, and raises `generation`.                   |
+| spare      | A worker started ahead of any document, kept by `set_spare_workers()` for the next one.                 |
+
 ## The files
 
 ```text
@@ -19,37 +47,23 @@ src/pdfguard/
 └── _cap.py         # MemoryCap: the OS refusing a worker memory past the limit (a job object on Windows)
 ```
 
-## Naming
-
-The public API is `__all__` in `__init__.py`, and nothing else. Every other module's name starts with an
-underscore. Inside those modules, a leading underscore says how far a name reaches, so that a name with one can be
-changed by reading only its module or its class:
-
-- A module-level name (a function, class, constant or global) starts with an underscore if no other module in
-  the package uses it. Only the package's own code counts: `tests/` and `scripts/` may use underscored names.
-- A method or attribute of an internal class starts with an underscore if nothing outside its class uses it. A
-  method the calling process calls by name in the worker, such as `_Reader.text`, is used outside.
-- On a public class, everything that is not part of the documented API starts with an underscore, even what other
-  modules use, such as `Remote._pdfguard`.
-- Names that Python or a base class fixes, such as dunders and `persistent_id`, stay as they are.
-
-A name that gains a use outside its module or class loses its underscore, and one that loses its last such use
-gains one.
-
 ## The layers
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph caller["calling process (no pypdfium2)"]
         Document -->|"one per worker, up to max_workers="| Slot
         Remote -->|ask| Slot
-        Slot --> WorkerProcess
+        Claims -.->|"lets one call at a time have a"| Slot
+        Slot -->|"a spare, or a new one"| WorkerProcess
+        WorkerProcess --> watchdog["its watchdog thread"]
     end
     subgraph worker["worker process"]
         server["_Server"] --> reader["_Reader"]
         server --> objects["objects kept by handle<br/>pypdfium2 module, PdfDocument, pages, ..."]
     end
     WorkerProcess <-->|"pipe: pickled request / reply"| server
+    watchdog -.->|"kills the worker past a limit"| server
     Document -.->|"bitmap pixels"| shm[("shared memory segment")]
     reader -.->|"draws into"| shm
 ```
@@ -69,45 +83,51 @@ flowchart LR
 
 ```text
 Document.text(index)
-  _claim_slot()                           # claims the first Slot no call has, or a new one while there are fewer than max_workers=
-  Slot.reading(index)                     # one deadline for the whole call, from here; a PdfError from it gets index
-    _ready_worker(deadline)               # the last worker, or a replacement (see "Replacing a worker")
-      take_worker()                       # a spare from set_spare_workers(), or a new WorkerProcess
-      _read("open", source, password)     # a new worker opens the document first, under the same deadline
-  read("text", index, max_text_chars)     # read is what Slot.reading yields: _read, bound to this worker and deadline
-    _read → _RequestPickler pickles ("call", <_Reader handle>, "text", args, {})
-    _request
-      header = (reply limit, handles the caller has dropped, sizes of the buffers that follow)
-                                          # reply limit: 4 × max_text_chars + 1 MiB for the reader, max_result_mib for pdf
-      WorkerProcess.request([header + request, *chunks of the buffers], deadline, memory_mib, read limit)
-                                          # read limit: reply limit + 1 MiB
-      _ReplyUnpickler unpickles the reply → returns the value, or raises the error
+  _claim_slot()                          # the first Slot no call has, or a new one, up to max_workers=
+  Slot.reading(index)                    # one deadline for the whole call, from here; its PdfErrors get index
+    _ready_worker(deadline)              # the last worker, or a replacement (see "Replacing a worker")
+      take_worker()                      # a spare from set_spare_workers(), or a new WorkerProcess
+      _read("open", source, password)    # a new worker opens the document first, under the same deadline
+  read("text", index, max_text_chars)    # what Slot.reading yields: _read, bound to this worker and deadline
+    _read                                # the request ("call", <_Reader handle>, "text", arguments, {})
+      _request                           # pickles it behind its header (see "On the wire")
+        WorkerProcess.request(messages, deadline, memory limit, read limit)
+        _ReplyUnpickler                  # returns the value, or raises the error
 ```
 
-In the worker:
+In the worker, `_serve` loops on `_Server.answer`: it reads the header, unpickles the request (`_RequestUnpickler`
+turns each handle into the object it names), runs the operation it names (`_OPERATIONS[op]`), and pickles what
+comes of it. A reply over its limit becomes `ResultTooLarge`, and the handles made for it are let go. A worker with
+no request waiting as it starts, which is usually a spare, first has PDFium find the system's fonts
+(`_find_fonts()`).
+
+### On the wire
+
+A request is one message, followed by the bytes of each buffer it names, and a reply is one message:
 
 ```text
-_serve(channel)
-  _find_fonts()                           # only if no request is waiting yet, which is usually a spare from set_spare_workers()
-  loop: _Server.answer(channel)
-    read the header: receive the buffers that follow, delete the dropped handles
-    _RequestUnpickler unpickles (op, *arguments)
-                                          # a handle comes out as the object it names
-    _OPERATIONS[op](*arguments)           # get, set, call, len, iter, getitem, ...
-    _result_reply(result)                 # pickle it; objects that must stay become new handles
-    PdfiumError → Damaged
-    reply longer than the limit → ResultTooLarge, and the new handles are let go
+calling process → worker
+  message 1      pickle(header) + pickle(request)
+                   header  = (reply limit, handles the caller has dropped, size of each buffer that follows)
+                   request = (op, *arguments)
+                     # a Remote goes as its handle, a PickleBuffer as its place among the buffers
+  messages 2…    each buffer, in messages of at most CHUNK (1 MiB)
+
+worker → calling process
+  one message    pickle(("ok", value)) or pickle(("raise", error)), in at most the reply limit
+                   # an object that stays in the worker goes as (handle, type name), and comes out as a Remote
 ```
 
-A document given as `bytes` goes to each new worker without being copied on either side:
+The header is a pickle of its own, ahead of the request, so the worker has the reply limit and the dropped handles
+even when the request cannot be unpickled. The reply limit depends on what the request asks: see
+[Limits by size](#limits-by-size).
 
-1. `Slot._ready_worker` wraps `Slot.source` in a `pickle.PickleBuffer`. `_RequestPickler.persistent_id` pickles only
-   its place in the request and sets the bytes aside, and the header lists their size.
-2. `_request` sends the request, then the bytes straight from `Slot.source`, in messages of at most `CHUNK` (1 MiB).
-3. The worker allocates one `ctypes` array of that size up front, receives the messages into it, and PDFium opens
-   the document in place there. The worker's footprint counts it once. (Receiving it as one message would not do:
-   on Python 3.13, `Connection.recv_bytes` holds a second copy as it reads, and macOS goes on charging the worker
-   for it.)
+A document given as `bytes` goes to each new worker as such a buffer (`Slot._ready_worker` wraps it in a
+`pickle.PickleBuffer`), with no second copy on either side. `_request` sends it straight from `Slot.source`. The
+worker allocates one `ctypes` array of its size up front and receives the messages into it, and PDFium opens the
+document in place there, so the worker's footprint counts it once. (Receiving it as one message would not do: on
+Python 3.13, `Connection.recv_bytes` holds a second copy as it reads, and macOS goes on charging the worker for
+it.)
 
 ## Holding a request to its limits
 
@@ -138,9 +158,14 @@ holding only spares or idle documents has no thread of pdfguard's when it forks.
 The deadline starts once the call has claimed its Slot. Time spent waiting for another thread's call on the same
 Slot is not counted.
 
-**On Windows**, each worker is in a job object of its own (`MemoryCap`), whose per-process memory limit is
-`memory_mib`. The kernel fails any allocation past it, so the limit holds even for memory allocated and freed
-between two samples.
+Every exception that leaves `request` kills the worker first, so a worker never outlives a failed call.
+`Slot._request` then retires it (see [Replacing a worker](#replacing-a-worker)), and the next call starts a new
+worker. TimedOut, MemoryExceeded and Crashed are the three `WorkerLost` errors.
+
+### Memory on Windows
+
+Each worker is in a job object of its own (`MemoryCap`), whose per-process memory limit is `memory_mib`. The kernel
+fails any allocation past it, so the limit holds even for memory allocated and freed between two samples.
 
 A refused allocation doesn't reliably stop the worker. It may crash, raise `MemoryError`, or carry on: PDFium
 sometimes skips what it could not allocate and draws the rest of the page. So pdfguard doesn't rely on what the
@@ -156,14 +181,12 @@ The limit is set at the first request, not when the worker starts, because a spa
 and so no limits, yet. The job also kills its worker when its last handle closes, so a worker can't outlive the
 calling process however that process ends.
 
-**On macOS and Linux**, `MemoryCap` does nothing (an unprivileged process can't give its child a cgroup there).
-Sampling the footprint every 20 ms is the only memory limit, so a worker can pass it by whatever it allocates
-between two samples.
+### Memory on macOS and Linux
 
-Every exception that leaves `request` kills the worker first, so a worker never outlives a failed call.
-`Slot._request` then calls `_retire()`, which raises the slot's `generation` once per worker (a Slot between
-workers has none to retire), and the next call starts a new worker. TimedOut, MemoryExceeded and Crashed are the
-three `WorkerLost` errors.
+`MemoryCap` does nothing there (an unprivileged process can't give its child a cgroup). Sampling the footprint
+every 20 ms is the only memory limit, so a worker can pass it by whatever it allocates between two samples.
+
+### Limits by size
 
 Three other limits are enforced by size, not by stopping the worker:
 
@@ -223,41 +246,48 @@ FIRST  = 3+  anything else a reply handed out, kept by that worker only
 When the worker pickles a reply, `_ReplyPickler.persistent_id` keeps some objects in the worker instead of copying
 them: modules, generators, bound methods, and anything from `pypdfium2` or `ctypes`. Each becomes a
 `(handle, type name)`. If the whole result cannot be pickled, the worker keeps all of it. In the calling process,
-`_ReplyUnpickler.persistent_load` turns each handle into a `Remote`:
+`_ReplyUnpickler.persistent_load` turns each handle into a `Remote`.
 
-```text
-Remote._pdfguard = _Location(slot, handle, generation, type_name)   # generation is None for a fixed handle
-
-remote.attr      → "get"; a method comes back as a Remote for the bound method, kept by that worker
-remote.attr = x  → "set"
-remote(...)      → "call"
-len, bool, iter, next, [], [] =, del [] → the matching op
-with remote:     → "call" __enter__ / __exit__
-```
+A Remote has one attribute of its own, `_pdfguard`, a `_Location(slot, handle, generation, type_name)` whose
+`generation` is None for a fixed handle. Everything else done to it goes to the worker as an op: `get`, `set`,
+`call`, `bool`, `len`, `iter`, `next`, `getitem`, `setitem` or `delitem`. `with` calls `__enter__` and `__exit__`,
+and reading a method gives a Remote for the bound method, kept by that worker.
 
 Arguments are pickled the same way in reverse: `_RequestPickler.persistent_id` sends a Remote as its handle. That
 handle is checked against the present `generation` first. A Remote from a replaced worker raises `Stale` before
 anything is sent.
 
 The caller lets go of handles lazily, because a finalizer can run at any moment, in any thread, even while another
-request holds the pipe. So a `weakref.finalize` on each Remote only appends `(generation, handle)` to
-`_collected`. The next call moves the entries for the present worker to `_dropped`, which the next request's
-header carries, and the worker deletes them before it answers. `Slot._live_remotes` counts the Remotes still held,
-which is what keeps a worker from being recycled out from under them.
+request holds the pipe. So a `weakref.finalize` on each Remote only appends `(generation, handle)` to `_collected`.
+The next call (`_count_collected()`) moves the entries for the present worker to `_dropped`, which the next
+request's header carries, and the worker deletes them before it answers. `Slot._live_remotes` counts the Remotes
+still held, which is what keeps a worker from being recycled out from under them.
 
 ## Replacing a worker
 
-`Slot._ready_worker()` runs at the start of every call:
+A Slot is filled by one worker after another:
 
-```text
-_ready_worker(deadline)
-  claims.check_usable()             # ValueError if closed; RuntimeError in a forked child
-  _count_collected()                # the Remotes collected since the last call
-  return the worker if _keeps() it  # it has not exited, and holds at most recycle_mib or has objects the caller holds
-  _retire()                         # kill it; generation += 1; every held Remote is now Stale
-  take_worker()                     # a spare from set_spare_workers(), or a new process
-  open the document in it           # failure here retires the worker too: it has no document open
+```mermaid
+stateDiagram-v2
+    [*] --> empty: Slot made
+    empty --> opening: a call needs a worker, take_worker()
+    opening --> ready: the document is open
+    opening --> empty: it could not be opened
+    ready --> busy: a request
+    busy --> ready: its reply, a value or an error to raise
+    busy --> empty: lost (TimedOut, MemoryExceeded or Crashed)
+    ready --> empty: the next call finds it exited, or over recycle_mib with no Remote held
+    ready --> [*]: Document.close()
 ```
+
+Every arrow back to `empty` is `Slot._retire()`, which ends the worker and raises the Slot's `generation`, once for
+each worker (a Slot between workers has none to retire). From then on, a Remote for one of that worker's objects
+raises `Stale`.
+
+`Slot._ready_worker()` runs at the start of every call. It asks `claims.check_usable()` (ValueError if the document
+is closed, RuntimeError in a forked child), then keeps the present worker (`_keeps()`) if that has not exited and
+either holds at most `recycle_mib` or has objects the caller holds. Otherwise it retires it and takes another,
+which opens the document.
 
 Starting a worker (`WorkerProcess.__init__`) runs `python -P -m pdfguard._worker FD`, passing one end of a
 `multiprocessing.Pipe` as an inherited descriptor (or a listed inheritable handle on Windows). The worker is also
@@ -270,10 +300,9 @@ starts another in its place. `atexit` calls `set_spare_workers(0)`.
 
 ## Several workers for one document
 
-Every call claims its Slot while it runs. One `Claims` per document, shared by all its Slots, keeps the only
-account of which Slots are claimed and whether the document is closed, and only `Claims` reads or changes it,
-under its own Condition. `text` and `render` claim any Slot through `_claim_slot()`. A call through `pdf` or
-`pdfium` always goes to the first Slot, and waits in `Slot._claim()` for that one. Both go through
+One `Claims` per document, shared by all its Slots, keeps the only account of which Slots are claimed and whether
+the document is closed, under its own Condition. `text` and `render` claim any Slot through `_claim_slot()`. A call
+through `pdf` or `pdfium` always goes to the first Slot, and waits in `Slot._claim()` for that one. Both go through
 `Claims.claim(pick)`:
 
 ```text
@@ -315,3 +344,20 @@ taking the Condition, and `Claims.close()` there only marks the document closed,
 parent thread had claimed at the fork is never let go in the child, and the parent may have held the lock. An
 `os.register_at_fork` hook, `_forget_workers()`, forgets the parent's spares and closes the child's copies of every
 worker's channel and stdin pipe, so a worker still ends when the parent does, even while the child lives on.
+
+## Naming
+
+The public API is `__all__` in `__init__.py`, and nothing else. Every other module's name starts with an
+underscore. Inside those modules, a leading underscore says how far a name reaches, so that a name with one can be
+changed by reading only its module or its class:
+
+- A module-level name (a function, class, constant or global) starts with an underscore if no other module in
+  the package uses it. Only the package's own code counts: `tests/` and `scripts/` may use underscored names.
+- A method or attribute of an internal class starts with an underscore if nothing outside its class uses it. A
+  method the calling process calls by name in the worker, such as `_Reader.text`, is used outside.
+- On a public class, everything that is not part of the documented API starts with an underscore, even what other
+  modules use, such as `Remote._pdfguard`.
+- Names that Python or a base class fixes, such as dunders and `persistent_id`, stay as they are.
+
+A name that gains a use outside its module or class loses its underscore, and one that loses its last such use
+gains one.
