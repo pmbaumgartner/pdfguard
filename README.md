@@ -128,7 +128,8 @@ pdfguard.open(path, limits=pdfguard.Limits(timeout_s=5, memory_mib=512))
 - Memory is what the system charges the process with: the physical footprint on macOS, resident plus swapped
   memory on Linux, the commit charge on Windows. Windows itself refuses the worker any memory past the limit. On
   macOS and Linux, memory is sampled every 20 ms, so a worker can pass the limit by what it allocates in that time
-  before it is stopped.
+  before it is stopped. On Linux, a worker also asks the kernel to end it before any other process if the system
+  or its container runs out of memory, which the call sees as `Crashed`.
 - A worker keeps some memory from every page it reads; `recycle_mib` replaces it before a long document creeps
   up to `memory_mib`. It must be less than `memory_mib`.
 

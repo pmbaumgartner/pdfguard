@@ -332,6 +332,13 @@ def test_a_worker_refused_memory_between_samples_fails_its_page_and_the_rest_rea
         assert document.text(2) == "After"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux has a process say that it is to be ended first")
+def test_a_worker_asks_the_kernel_to_end_it_first_when_memory_runs_out(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report")) as document:
+        (worker,) = document.worker_pids
+        assert Path(f"/proc/{worker}/oom_score_adj").read_text().strip() == "1000"
+
+
 def test_a_bitmap_that_finds_no_shared_memory_fails_and_the_document_reads_on(
     pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

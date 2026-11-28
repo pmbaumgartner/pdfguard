@@ -33,7 +33,7 @@ import threading
 import traceback
 import types
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, override
 
@@ -360,6 +360,15 @@ def _serve(channel: Channel) -> None:
         del reply  # not held while the next request waits, nor counted in its memory
 
 
+def _end_first_when_memory_runs_out() -> None:
+    """Have Linux end this process before any other when the system, or the container, runs out of memory. Left
+    to itself the kernel ends the largest process, which may be the calling one; this way it stays, and its call
+    raises `Crashed`. Any process may raise its own score. Where /proc cannot be written, the kernel chooses as
+    it would have."""
+    with suppress(OSError), open("/proc/self/oom_score_adj", "w") as score:
+        score.write("1000")
+
+
 def _end_with_parent() -> None:
     """End this process when the calling process is gone, even in the middle of a PDFium call.
 
@@ -379,5 +388,7 @@ if __name__ == "__main__":
     logging.getLogger("pypdfium2").setLevel(logging.ERROR)
     # Ctrl-C reaches every process of the foreground group; the calling process alone ends this one.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if sys.platform == "linux":
+        _end_first_when_memory_runs_out()
     threading.Thread(target=_end_with_parent, daemon=True).start()
     _serve(Channel(int(sys.argv[1])))

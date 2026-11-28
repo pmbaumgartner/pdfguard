@@ -187,6 +187,13 @@ calling process however that process ends.
 `MemoryCap` does nothing there (an unprivileged process can't give its child a cgroup). Sampling the footprint
 every 20 ms is the only memory limit, so a worker can pass it by whatever it allocates between two samples.
 
+On Linux, the system or a container can still run out of memory: a worker passes its limit between two samples, or
+the container has less than its workers are allowed between them. The kernel then kills the process that holds the
+most, which may be the calling one. So a worker, as it starts, writes 1000 to `/proc/self/oom_score_adj`
+(`_end_first_when_memory_runs_out`). That is the highest value: the kernel kills this process before any other, and
+setting it needs no privilege. The calling process lives, and the call the worker was answering raises `Crashed`.
+This does not help where a container is set to be killed whole (`memory.oom.group`).
+
 ### Limits by size
 
 Three other limits are enforced by size, not by stopping the worker:
