@@ -76,6 +76,15 @@ class Limits:
             raise ValueError("recycle_mib must be positive and less than memory_mib")
 
 
+class _WorkerTraceback(Exception):
+    """The traceback an error had in its worker, as text. The error has it as its cause when it is raised again
+    here, so that it prints above this process's own, as the standard library's process pools print theirs."""
+
+    @override
+    def __str__(self) -> str:
+        return f'\n"""\n{self.args[0]}"""'
+
+
 class _Resources:
     """What a slot holds outside this process: its worker, so it can be ended
     when the slot is collected without having been closed."""
@@ -418,7 +427,10 @@ class Slot:
         except BaseException:
             self._retire()  # request() has ended it
             raise
-        status, value = _ReplyUnpickler(io.BytesIO(reply), self).load()
-        if status == "raise":
-            raise value
-        return value
+        answer = _ReplyUnpickler(io.BytesIO(reply), self).load()
+        if answer[0] == "ok":
+            return answer[1]
+        _, error, raised_at = answer
+        if raised_at is not None:
+            error.__cause__ = _WorkerTraceback(raised_at)
+        raise error

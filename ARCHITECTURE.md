@@ -115,7 +115,7 @@ calling process → worker
   messages 2…    each buffer, in messages of at most CHUNK (1 MiB)
 
 worker → calling process
-  one message    pickle(("ok", value)) or pickle(("raise", error)), in at most the reply limit
+  one message    pickle(("ok", value)) or pickle(("raise", error, traceback)), in at most the reply limit
                    # an object that stays in the worker goes as (handle, type name), and comes out as a Proxy
 ```
 
@@ -342,6 +342,10 @@ but has not yet read through it finds the document closed. Only then does it end
   because unpickling it would import pypdfium2 in the caller. `_ErrorPickler.persistent_id` refuses anything of
   pypdfium2's as the error is pickled.
 - Other exceptions (`ValueError`, `IndexError`, `ctypes.ArgumentError`, ...) are raised again as they are.
+- An error that is not a `PdfError` also brings its traceback from the worker, as text, so the caller can see where
+  it was raised. `Slot._request` sets it as the error's `__cause__` (a `_WorkerTraceback`), which Python prints
+  above the caller's own traceback, as it does for an error from the standard library's process pools. A `PdfError`
+  brings none: it reports on the document, and where the worker raised it adds nothing.
 - A `BaseException` that is not an `Exception` ends the worker, and the caller sees `Crashed`.
 - `WorkerLost` and its subclasses are raised only in the calling process, by `WorkerProcess.request`.
 

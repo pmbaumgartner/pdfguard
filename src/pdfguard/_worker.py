@@ -30,6 +30,7 @@ import pickle
 import signal
 import sys
 import threading
+import traceback
 import types
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import closing, contextmanager
@@ -39,7 +40,7 @@ from typing import Any, override
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
-from pdfguard._errors import Damaged, Encrypted, ResultTooLarge, TextTooLong
+from pdfguard._errors import Damaged, Encrypted, PdfError, ResultTooLarge, TextTooLong
 from pdfguard._wire import BYTES_PER_PIXEL, CHUNK, FIRST, PDF, PDFIUM, READER, Channel
 
 # Annotations are drawn, as viewers show them. The limited image cache drops
@@ -311,21 +312,26 @@ class _Server:
 def _error_reply(error: Exception, limit: int) -> bytes | memoryview:
     """The reply that raises `error` in the calling process, in at most `limit` bytes: as itself, unless it is
     pypdfium2's, or carries something of pypdfium2's, which would have pypdfium2 imported there to be unpickled.
+    The traceback it has here goes with it, as text, for the caller to see where it was raised. A `PdfError` goes
+    without one: it says what is wrong with the document, which no frame here adds to.
     An error over the limit fails as it is pickled, as a result does, and raises `ResultTooLarge` instead."""
+    raised_at = None if isinstance(error, PdfError) else "".join(traceback.format_exception(error))
     try:
         try:
-            return _pickle_error(_ErrorPickler, error, limit)
+            return _pickle_error(_ErrorPickler, error, raised_at, limit)
         except ResultTooLarge:
             raise
         except Exception:
-            return _pickle_error(pickle.Pickler, RuntimeError(f"{type(error).__qualname__}: {error}"), limit)
+            stand_in = RuntimeError(f"{type(error).__qualname__}: {error}")
+            return _pickle_error(pickle.Pickler, stand_in, raised_at, limit)
     except ResultTooLarge:
-        return pickle.dumps(("raise", ResultTooLarge(f"the error is over the limit of {limit} bytes when copied")))
+        too_large = ResultTooLarge(f"the error is over the limit of {limit} bytes when copied")
+        return pickle.dumps(("raise", too_large, None))
 
 
-def _pickle_error(pickler: type[pickle.Pickler], error: Exception, limit: int) -> memoryview:
+def _pickle_error(pickler: type[pickle.Pickler], error: Exception, raised_at: str | None, limit: int) -> memoryview:
     buffer = _BoundedBuffer(limit)
-    pickler(buffer).dump(("raise", error))
+    pickler(buffer).dump(("raise", error, raised_at))
     return buffer.getbuffer()
 
 

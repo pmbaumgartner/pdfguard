@@ -1,5 +1,6 @@
 """pypdfium2's own API, used through the worker."""
 
+import ctypes
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,13 @@ def test_errors_in_the_worker_are_raised_here(pdf: Pdfs, tmp_path: Path) -> None
         with pytest.raises(pdfguard.Damaged):
             document.pdfium.PdfDocument(letter)
         assert document.worker_pids == worker
+
+
+def test_an_error_in_the_worker_brings_the_traceback_it_had_there(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report")) as document:
+        with pytest.raises(ctypes.ArgumentError) as bad_argument:
+            document.pdf.get_page_size("first")
+        assert "in get_page_size" in str(bad_argument.value.__cause__)  # the function of pypdfium2's that raised it
 
 
 def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) -> None:

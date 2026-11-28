@@ -104,7 +104,8 @@ raises `IndexError`, and reading a closed document raises `ValueError`. Any othe
 pypdfium2's API, such as a `ValueError` or a `ctypes.ArgumentError` for a bad argument, is raised in your
 process as it was in the worker. The exceptions are an error that cannot be copied to your process (it is
 pypdfium2's own, carries a pypdfium2 object, or cannot be pickled), which is raised as a `RuntimeError` that
-names it, and an error over `max_result_mib`, which is raised as `ResultTooLarge`.
+names it, and an error over `max_result_mib`, which is raised as `ResultTooLarge`. An error raised in the
+worker that is not a `PdfError` brings the traceback it had there, which prints above your own.
 
 ## Limits
 
