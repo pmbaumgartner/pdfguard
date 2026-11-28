@@ -10,7 +10,7 @@ thread in the calling process watches each request for its deadline and its memo
 src/pdfguard/
 ├── __init__.py     # the public names; open = Document
 ├── _document.py    # Document and Bitmap: what the caller holds
-├── _slot.py        # Limits; Slot, one per worker a document may run, refilled when its worker is lost; Remote
+├── _slot.py        # Limits; Claims; Slot, one per worker a document may run, refilled when its worker is lost; Remote
 ├── _process.py     # WorkerProcess (start, request, kill), the spare workers that warm() keeps
 ├── _worker.py      # the worker's main: _Server answers requests, _Reader opens, draws and reads text
 ├── _wire.py        # what both sides share: the channel type, the fixed handles, bytes per pixel
@@ -245,7 +245,7 @@ which is what keeps a worker from being recycled out from under them.
 
 ```text
 _ready_worker(deadline)
-  check_usable()                    # ValueError if closed; RuntimeError in a forked child
+  claims.check_usable()             # ValueError if closed; RuntimeError in a forked child
   _count_collected()                # the Remotes collected since the last call
   return the worker if _keeps() it  # it has not exited, and holds at most recycle_mib or has objects the caller holds
   _retire()                         # kill it; generation += 1; every held Remote is now Stale
@@ -264,27 +264,28 @@ starts another in its place. `atexit` calls `warm(0)`.
 
 ## Several workers for one document
 
-Every call claims its Slot while it runs, and there is one account of which Slots are claimed: each Slot's
-`claimed`, read and set only under the document's Condition, `_claims`, which every Slot shares. `text` and
-`render` claim any Slot through `_claim_slot()`. A call through `pdf` or `pdfium` always goes to the first Slot,
-and waits in `Slot._claim()` for that one. Both go through `claim(claims, pick)` in `_slot.py`:
+Every call claims its Slot while it runs. One `Claims` per document, shared by all its Slots, keeps the only
+account of which Slots are claimed and whether the document is closed, and only `Claims` reads or changes it,
+under its own Condition. `text` and `render` claim any Slot through `_claim_slot()`. A call through `pdf` or
+`pdfium` always goes to the first Slot, and waits in `Slot._claim()` for that one. Both go through
+`Claims.claim(pick)`:
 
 ```text
-claim(claims, pick)                 # under the Condition
-  until pick() gives a Slot, wait to be notified
-    Document._free_slot             # the first Slot in list order that no call has claimed, or, if there is none
+Claims.claim(pick)                  # under the Condition
+  until pick(claimed) gives a Slot, wait to be notified; check_usable() before each pick
+    Document._free_slot             # the first Slot in list order that is not claimed, or, if there is none
                                     # and there are fewer than workers=, a new Slot (its worker starts on first use)
-    Slot._if_free                   # this Slot, if no call has claimed it
-  on leaving: claimed = False, notify_all   # some wait for this Slot, others for any
+    Slot._claim                     # this Slot, if it is not claimed
+  on leaving: remove it from claimed, notify_all   # some wait for this Slot, others for any
 ```
 
 A read waiting for a Slot is never parked behind one claimed Slot while another Slot is let go.
 
 Searching in list order means a single thread always gets the first Slot. That is the one behind `document.pdf`,
 so a single-threaded caller sees the changes it made through `pdf`. Every Slot has its own worker and generation,
-and each worker gets the full limits. `Document.close()` marks every Slot closed under the Condition, and wakes
-every thread waiting on it, before it waits for any call to end, so a thread that has a Slot but has not yet read
-through it finds the document closed.
+and each worker gets the full limits. `Document.close()` calls `Claims.close()`, which marks the document closed
+and wakes every thread waiting on the Condition before it waits for the calls to end, so a thread that has a Slot
+but has not yet read through it finds the document closed. Only then does it end each Slot's worker.
 
 ## Errors across the pipe
 
@@ -301,7 +302,7 @@ through it finds the document closed.
 
 ## Fork safety
 
-`_Resources` records the PID that made it. In a forked child, a Slot's `check_usable()` raises `RuntimeError`, and
-closing it there leaves the parent's worker alone. An `os.register_at_fork` hook, `_forget_workers()`, forgets the
+`Claims` and `_Resources` each record the PID that made them. In a forked child, `Claims.check_usable()` raises
+`RuntimeError`, and closing the document there leaves the parent's workers alone. An `os.register_at_fork` hook, `_forget_workers()`, forgets the
 parent's spares and closes the child's copies of every worker's channel and stdin pipe, so a worker still ends
 when the parent does, even while the child lives on.

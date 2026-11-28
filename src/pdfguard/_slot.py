@@ -11,7 +11,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Set
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any, NamedTuple, override
@@ -79,11 +79,9 @@ class _Resources:
 
     def __init__(self) -> None:
         self.worker: WorkerProcess | None = None
-        self.closed = False
         self.owner_pid = os.getpid()  # a forked process has only a copy of it
 
     def close(self) -> None:
-        self.closed = True
         if os.getpid() != self.owner_pid:
             return  # the worker is the parent's, which goes on using it
         worker, self.worker = self.worker, None
@@ -209,30 +207,61 @@ class _ReplyUnpickler(pickle.Unpickler):
         return self._slot.remote(*pid)
 
 
-@contextmanager
-def claim(claims: threading.Condition, pick: Callable[[], "Slot | None"]) -> Generator["Slot"]:
-    """The slot that `pick` gives, claimed for this call alone. `pick` is called under `claims`, and again each time
-    a slot is let go, until it gives one."""
-    with claims:
-        while (slot := pick()) is None:
-            claims.wait()
-        slot.claimed = True
-    try:
-        yield slot
-    finally:
-        with claims:
-            slot.claimed = False
-            # All of them: some wait for this slot, others for whichever is free.
-            claims.notify_all()
+class Claims:
+    """The one account of which of a document's slots a call has claimed, and of whether the document is closed,
+    shared by every slot of the document. A call claims a slot while it runs, so the calls on a slot take turns."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._claimed: set[Slot] = set()
+        self._closed = False
+        self._owner_pid = os.getpid()  # a forked process has only a copy of it
+
+    def check_usable(self) -> None:
+        """Raise unless the document can be read: ValueError once it is closed, RuntimeError in a process forked
+        after it was opened."""
+        if self._closed:
+            raise ValueError("the document is closed")
+        if os.getpid() != self._owner_pid:
+            # Its workers and the pipes to them are the parent's, which would read the replies meant for this process.
+            raise RuntimeError("the document was opened in the process this one was forked from: open it again here")
+
+    @contextmanager
+    def claim(self, pick: Callable[[Set["Slot"]], "Slot | None"]) -> Generator["Slot"]:
+        """The slot that `pick` gives, claimed for this call alone. `pick` is given the claimed slots, and is asked
+        again each time one is let go, until it gives one: the document may have been closed while this thread
+        waited."""
+        with self._condition:
+            while True:
+                self.check_usable()
+                if (slot := pick(self._claimed)) is not None:
+                    break
+                self._condition.wait()
+            self._claimed.add(slot)
+        try:
+            yield slot
+        finally:
+            with self._condition:
+                self._claimed.discard(slot)
+                # All of them: some wait for this slot, others for whichever is free.
+                self._condition.notify_all()
+
+    def close(self) -> None:
+        """Close the document: every thread waiting for a slot, and every one that has a slot but has yet to read
+        through it, raises ValueError. Returns once no call has a slot."""
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            while self._claimed:
+                self._condition.wait()
 
 
 class Slot:
     """One of a document's `workers`: the place that one worker process after another fills, each replacing
-    the last when it is lost. It holds the present worker, the objects the caller holds from it, and the calls
-    on it, which take turns: a call claims the slot while it runs. `claimed` is read and set only under `claims`,
-    the document's condition, which every one of its slots shares."""
+    the last when it is lost. It holds the present worker and the objects the caller holds from it. A call claims
+    it through `claims`, the document's account, while the call runs."""
 
-    def __init__(self, source: str | bytes, password: str | None, limits: Limits, claims: threading.Condition) -> None:
+    def __init__(self, source: str | bytes, password: str | None, limits: Limits, claims: Claims) -> None:
         self.source = source  # the file's absolute path, or the document itself
         self.password = password
         self.limits = limits
@@ -243,7 +272,6 @@ class Slot:
         self._pdf_reply_limit = limits.max_result_mib * _MIB
         self._reader_reply_limit = 4 * limits.max_text_chars + _MIB
         self._claims = claims
-        self.claimed = False
         self._resources = _Resources()
         self._finalizer = weakref.finalize(self, self._resources.close)
         self.generation = 0  # which worker is the present one: it changes whenever a worker is retired
@@ -257,37 +285,14 @@ class Slot:
         with self._claim():
             self._ready_worker(self._deadline())
 
-    def mark_closed(self) -> None:
-        """Have every call from now on raise ValueError, without waiting for a call another thread is making. Under
-        `claims`, with every thread waiting on it notified, so that one waiting for its turn raises too."""
-        self._resources.closed = True
-
-    def close(self) -> None:
-        """End the worker, once a call another thread is making on it has ended, after `mark_closed`."""
-        with self._claims:
-            self.mark_closed()
-            self._claims.notify_all()
-            while self.claimed:
-                self._claims.wait()
+    def end_worker(self) -> None:
+        """End the present worker. Only once `Claims.close` has returned: a call still running on the slot would
+        lose its worker."""
         self._resources.close()
 
     def _claim(self) -> AbstractContextManager["Slot"]:
         """Claim this slot, once no other call has it."""
-        return claim(self._claims, self._if_free)
-
-    def _if_free(self) -> "Slot | None":
-        self.check_usable()  # each time asked: the document may have been closed while this thread waited
-        return None if self.claimed else self
-
-    def check_usable(self) -> None:
-        """Raise unless the slot can be read through: ValueError once it is closed, RuntimeError in a process
-        forked after it was opened."""
-        resources = self._resources
-        if resources.closed:
-            raise ValueError("the document is closed")
-        if os.getpid() != resources.owner_pid:
-            # Its worker and the pipe to it are the parent's, which would read the replies meant for this process.
-            raise RuntimeError("the document was opened in the process this one was forked from: open it again here")
+        return self._claims.claim(lambda claimed: None if self in claimed else self)
 
     @property
     def worker_pid(self) -> int | None:
@@ -338,7 +343,7 @@ class Slot:
     def _ready_worker(self, deadline: float) -> WorkerProcess:
         """A worker with this document open: the one from the last call, or a
         new one if that was lost, has died since, or holds too much to keep."""
-        self.check_usable()
+        self._claims.check_usable()  # a call that claimed the slot before the document was closed reads no further
         self._count_collected()
         worker = self._resources.worker
         if worker is not None and self._keeps(worker):

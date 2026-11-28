@@ -8,15 +8,14 @@ import math
 import operator
 import os
 import sys
-import threading
-from collections.abc import Generator
+from collections.abc import Generator, Set
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pdfguard._errors import Damaged, WorkerLost
-from pdfguard._slot import Limits, Slot, claim
+from pdfguard._slot import Claims, Limits, Slot
 from pdfguard._wire import BYTES_PER_PIXEL, PDF, PDFIUM
 
 if TYPE_CHECKING:
@@ -106,14 +105,15 @@ class Document:
             with open(source, "rb"):
                 pass
         self._workers = workers
-        self._claims = threading.Condition()
+        self._claims = Claims()
         self._first = Slot(source, password, limits or Limits(), self._claims)  # `pdf`'s
         # A slot for each worker, the first first: the others are made when `text` or `render` first needs them.
-        self._slots = [self._first]
+        # A tuple, replaced as it grows, so that it can be read without the lock.
+        self._slots: tuple[Slot, ...] = (self._first,)
         try:
             self._first.open()
         except BaseException:
-            self._first.close()
+            self.close()
             raise
 
     def __enter__(self) -> Self:
@@ -129,15 +129,9 @@ class Document:
 
     def close(self) -> None:
         """End the document's workers. Reading a closed document raises ValueError."""
-        with self._claims:
-            slots = list(self._slots)  # all of them: none is made once the first is closed
-            # Every slot at once, before any call ends: a thread that has a slot and has yet to read through it
-            # finds it closed, as does every thread waiting for one, notified here.
-            for slot in slots:
-                slot.mark_closed()
-            self._claims.notify_all()
-        for slot in slots:
-            slot.close()
+        self._claims.close()
+        for slot in self._slots:  # all of them: none is made once the document is closed
+            slot.end_worker()
 
     def text(self, index: int) -> str:
         """The page's text, in the order PDFium reads it."""
@@ -188,9 +182,7 @@ class Document:
     def worker_pids(self) -> tuple[int, ...]:
         """The process IDs of the workers serving this document now, the first worker's first if it has one;
         a worker that was lost has none until the next call that needs it."""
-        with self._claims:
-            slots = list(self._slots)
-        return tuple(pid for slot in slots if (pid := slot.worker_pid) is not None)
+        return tuple(pid for slot in self._slots if (pid := slot.worker_pid) is not None)
 
     @property
     def pdf(self) -> "PdfDocument":
@@ -216,17 +208,15 @@ class Document:
         """A slot to read a page through, claimed for this call alone: the first that no call has claimed, so that a
         caller with one thread sees what it changed through `pdf`, or a new one, of which there come to be as
         many as are needed at once, up to `workers`; or, when there can be no other, the first to be let go."""
-        return claim(self._claims, self._free_slot)
+        return self._claims.claim(self._free_slot)
 
-    def _free_slot(self) -> Slot | None:
-        """The first slot no call has claimed, or a new one if there can be another; None if neither. Under `_claims`,
-        and asked again each time a slot is let go: the document may have been closed while this thread waited."""
-        self._first.check_usable()
-        slot = next((slot for slot in self._slots if not slot.claimed), None)
+    def _free_slot(self, claimed: Set[Slot]) -> Slot | None:
+        """The first slot not in `claimed`, or a new one if there can be another; None if neither."""
+        slot = next((slot for slot in self._slots if slot not in claimed), None)
         if slot is None and len(self._slots) < self._workers:
             # It starts its worker in the call that first reads through it, within that call's time limit.
             slot = Slot(self._first.source, self._first.password, self._first.limits, self._claims)
-            self._slots.append(slot)
+            self._slots = (*self._slots, slot)
         return slot
 
 
