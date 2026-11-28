@@ -79,15 +79,16 @@ class WorkerProcess:
         self, messages: list[bytes | memoryview], deadline: float, memory_bytes: int, read_limit_bytes: int
     ) -> bytes:
         """The worker's reply to `messages`, of at most `read_limit_bytes`. A
-        worker that runs past `deadline`, or holds or is refused more than
-        `memory_bytes`, is killed, and raises `TimedOut` or `MemoryExceeded`;
-        one that dies, or whose reply is longer, raises `Crashed`. The limits
-        hold from the first byte sent to the last received, while either side
-        is still writing. No worker outlives an exception from here."""
+        worker that runs past `deadline`, or holds more than `memory_bytes` or
+        is known to have been refused more, is killed, and raises `TimedOut` or
+        `MemoryExceeded`; one that dies, or whose reply is longer, raises
+        `Crashed`. The limits hold from the first byte sent to the last
+        received, while either side is still writing. No worker outlives an
+        exception from here."""
         try:
+            self._cap.limit(memory_bytes)
+            self._watch_request(deadline, memory_bytes)
             try:
-                self._cap.limit(memory_bytes)
-                self._watch_request(deadline, memory_bytes)
                 # Blocking: a worker the watchdog kills closes the channel, which ends a send or a receive.
                 for message in messages:
                     self.channel.send_bytes(message)

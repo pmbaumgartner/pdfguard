@@ -234,6 +234,8 @@ class Claims:
         """The slot that `pick` gives, claimed for this call alone. `pick` is given the claimed slots, and is asked
         again each time one is let go, until it gives one: the document may have been closed while this thread
         waited."""
+        # First without the lock: in a process forked while a thread of the parent's held it, it is never let go.
+        self.check_usable()
         with self._condition:
             while True:
                 self.check_usable()

@@ -131,7 +131,7 @@ _watchdog, every 20 ms while a request is watched
                                           # the killed worker closes the pipe, which ends a blocked send or receive
 ```
 
-The last look, at `unwatch`, is what holds a reply that comes before the first sample to the limits. The
+The last look, at `unwatch`, is what holds a reply that comes before the next sample to the limits. The
 watchdog thread ends with its worker, or once no request has come for a second (`_IDLE_S`), so that a process
 holding only spares or idle documents has no thread of pdfguard's when it forks.
 
@@ -144,8 +144,13 @@ between two samples.
 
 A refused allocation doesn't reliably stop the worker. It may crash, raise `MemoryError`, or carry on: PDFium
 sometimes skips what it could not allocate and draws the rest of the page. So pdfguard doesn't rely on what the
-worker does. The job posts a message to a completion port at each refusal, `has_refused()` drains the port, and
-any refusal makes the call raise `MemoryExceeded`, even if the worker went on to send a reply.
+worker does. The job posts a message to a completion port at a refusal, `has_refused()` drains the port, and
+a refusal found there makes the call raise `MemoryExceeded`, even if the worker went on to send a reply.
+
+The cap is what Windows guarantees, not the message, whose
+[delivery is not guaranteed](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port#remarks).
+A worker that carries on after a refusal whose message never came answers as if nothing had happened, perhaps
+with a page drawn without what it could not allocate, and the call raises nothing.
 
 The limit is set at the first request, not when the worker starts, because a spare from `set_spare_workers()` has no document,
 and so no limits, yet. The job also kills its worker when its last handle closes, so a worker can't outlive the
@@ -305,8 +310,8 @@ but has not yet read through it finds the document closed. Only then does it end
 ## Fork safety
 
 `Claims` and `_Resources` each record the PID that made them. In a forked child, `Claims.check_usable()` raises
-`RuntimeError`, and closing the document there leaves the parent's workers alone. `Claims.close()` there only
-marks the document closed, without the Condition: a Slot a parent thread had claimed at the fork is never let go
-in the child, and the parent may have held the lock. An `os.register_at_fork` hook, `_forget_workers()`, forgets the
-parent's spares and closes the child's copies of every worker's channel and stdin pipe, so a worker still ends
-when the parent does, even while the child lives on.
+`RuntimeError`, and closing the document there leaves the parent's workers alone. `Claims.claim()` asks it before
+taking the Condition, and `Claims.close()` there only marks the document closed, without the Condition: a Slot a
+parent thread had claimed at the fork is never let go in the child, and the parent may have held the lock. An
+`os.register_at_fork` hook, `_forget_workers()`, forgets the parent's spares and closes the child's copies of every
+worker's channel and stdin pipe, so a worker still ends when the parent does, even while the child lives on.

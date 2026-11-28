@@ -76,6 +76,8 @@ if sys.platform == "win32":
         allocations fail, and the job posts a message to a completion port, which
         is how the calling process learns of it whatever the worker made of the
         failure: a crash, a MemoryError, or a page drawn without what it lacked.
+        Windows does not guarantee that the message arrives: the limit holds
+        either way, but a refusal the worker lived through can go unseen.
 
         The job ends the worker when its last handle closes, which this process
         holds: the worker cannot outlive it, even one too busy to see its
@@ -124,7 +126,7 @@ if sys.platform == "win32":
             )
 
         def has_refused(self) -> bool:
-            """Whether the worker has been refused memory since the last time this was asked."""
+            """Whether the job has told of the worker being refused memory since the last time this was asked."""
             message, key, overlapped = wintypes.DWORD(), ctypes.c_size_t(), ctypes.c_void_p()
             refused = False
             # Every message waiting, without waiting for more: the job also tells of the worker starting and ending.

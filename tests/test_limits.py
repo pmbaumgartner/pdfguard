@@ -310,10 +310,12 @@ def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
 
 
 @pytest.mark.memory_sampled
-def test_a_reply_before_the_first_sample_is_held_to_the_memory_limit(
-    pdf: Pdfs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(_process, "_POLL_S", 60)  # every reply comes before the first sample
+def test_a_reply_before_the_next_sample_is_held_to_the_memory_limit(pdf: Pdfs, monkeypatch: pytest.MonkeyPatch) -> None:
+    caller = threading.current_thread()
+    # The watchdog's samples find nothing held: only the look this thread takes, as the reply comes, sees the worker.
+    monkeypatch.setattr(
+        _process, "footprint", lambda pid: footprint(pid) if threading.current_thread() is caller else 0
+    )
     # Any worker holds more than 1 MiB.
     with pytest.raises(pdfguard.MemoryExceeded):
         pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=1))
@@ -438,6 +440,16 @@ def test_a_file_that_is_not_a_pdf_is_damaged(tmp_path: Path) -> None:
 def test_a_missing_file_is_the_usual_error(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         pdfguard.open(tmp_path / "nowhere.pdf")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="the platform has no named pipe to open as a file")
+def test_a_path_that_never_opens_fails_on_time(tmp_path: Path) -> None:
+    pipe = tmp_path / "pipe.pdf"
+    os.mkfifo(pipe)  # opening it waits for a writer, which never comes
+    started = time.monotonic()
+    failure = failure_of(lambda: pdfguard.open(pipe, limits=pdfguard.Limits(timeout_s=1)))
+    assert isinstance(failure, pdfguard.TimedOut)
+    assert time.monotonic() - started < 2
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows removes no file that a process has open")

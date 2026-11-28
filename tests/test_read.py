@@ -1,5 +1,7 @@
 """What an ordinary document gives back."""
 
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -107,6 +109,17 @@ def test_a_document_opens_from_its_bytes(pdf: Pdfs) -> None:
         assert document.text(0) == "Page one of the report"
         assert document.worker_pids != first
         assert document.text(2) == "Page three of the report"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows takes `..` out of a path before it follows a link")
+def test_a_path_back_out_of_a_linked_directory_opens_the_file_the_os_finds(pdf: Pdfs, tmp_path: Path) -> None:
+    # `link/..` is the directory the link leads into, not the one the link is in.
+    inner = tmp_path / "outer" / "inner"
+    inner.mkdir(parents=True)
+    shutil.copy(pdf("report"), inner.parent)
+    (tmp_path / "link").symlink_to(inner)
+    with pdfguard.open(tmp_path / "link" / ".." / "report.pdf") as document:
+        assert len(document) == 3
 
 
 def test_a_document_that_needs_a_password_opens_with_it_in_every_worker(encrypted: Path) -> None:

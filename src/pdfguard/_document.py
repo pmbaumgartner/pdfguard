@@ -12,6 +12,7 @@ from collections.abc import Generator, Set
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pdfguard._errors import Damaged, WorkerLost
@@ -102,11 +103,10 @@ class Document:
         max_workers = operator.index(max_workers)
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1")
-        source = source if isinstance(source, bytes) else os.path.abspath(os.fspath(source))
-        if isinstance(source, str):
-            # A file that cannot be read at all fails here, without a worker started for it.
-            with open(source, "rb"):
-                pass
+        # A path is anchored to the working directory as it is now, which a worker need not share. Its `..` stay
+        # in, for the OS, which follows a link before it steps back out of it. Only a worker opens the file, within
+        # the time limit: a path that never opens would otherwise hold this process for good.
+        source = source if isinstance(source, bytes) else str(Path(source).absolute())
         self._max_workers = max_workers
         self._claims = Claims()
         self._first = Slot(source, password, limits or Limits(), self._claims)  # `pdf`'s
