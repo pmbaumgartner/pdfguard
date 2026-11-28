@@ -76,9 +76,8 @@ class Document:
     many threads can call `text` and `render` side by side. The others start
     when they are first needed, each opens the document itself, and each has
     the limits to itself. `pdf` is the first worker's alone (or, once that
-    one is lost, its replacement's), and the others read the document
-    without what was changed through it; with one thread reading at a time,
-    every call goes to the first.
+    one is lost, its replacement's); with one thread reading at a time, every
+    call goes to the first.
 
     Every call that reaches the worker raises a `PdfError` when the document
     or page cannot be read within the limits; the document stays usable, and
@@ -123,8 +122,7 @@ class Document:
         self.close()
 
     def __len__(self) -> int:
-        # Asked each time, of the first worker, and so can raise as any call can: the document can gain and lose
-        # pages through `pdf`.
+        # Asked of the first worker, and so can raise as any call can.
         return len(self.pdf)
 
     def close(self) -> None:
@@ -162,7 +160,7 @@ class Document:
         with self._claim_slot() as slot, slot.reading(index) as read:
             size_pt = read("page_size", index)
             if not all(math.isfinite(edge) and edge > 0 for edge in size_pt):
-                raise Damaged(f"the page's size is {size_pt[0]} x {size_pt[1]} points", index)
+                raise Damaged(f"the page's size is {size_pt[0]} x {size_pt[1]} points")
             width, height = _bitmap_size(size_pt, _scale(size_pt, dpi, long_edge), slot.limits.max_pixels)
             size = width * height * BYTES_PER_PIXEL[color]
             with _white_segment(size) as (name, pixels):
@@ -194,6 +192,10 @@ class Document:
         worker, and what comes back stands for them here, as a `Remote`; after
         the worker is replaced they raise `Stale`, and are to be had again from
         this property, which then gives the document as the new worker opened it.
+
+        It is for reading: changing the document through it is not supported. A
+        worker can be replaced between any two calls, when it is lost or
+        recycled, and its replacement opens the document as it was given.
         """
         # Typed as what it stands for, so that pypdfium2's names and signatures are checked and completed. It is a
         # `Remote`, as is every pypdfium2 object it gives; `pdfium` is a module, which no annotation can name.
@@ -206,7 +208,7 @@ class Document:
 
     def _claim_slot(self) -> AbstractContextManager[Slot]:
         """A slot to read a page through, claimed for this call alone: the first that no call has claimed, so that a
-        caller with one thread sees what it changed through `pdf`, or a new one, of which there come to be as
+        caller with one thread keeps to one worker, or a new one, of which there come to be as
         many as are needed at once, up to `workers`; or, when there can be no other, the first to be let go."""
         return self._claims.claim(self._free_slot)
 

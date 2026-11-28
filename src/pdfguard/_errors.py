@@ -4,8 +4,10 @@ nothing here imports pypdfium2."""
 
 class PdfError(Exception):
     """A document or page that could not be read. `index` is the page's index,
-    as the call was given it, or None when the failure is the document's, or
-    came of a call on pypdfium2's own API."""
+    as the call was given it, for `Document.text` and `Document.render`, even
+    when what failed was opening the document in a new worker for the call;
+    None for anything else, such as opening the document or a call on
+    pypdfium2's own API."""
 
     def __init__(self, detail: str, index: int | None = None) -> None:
         super().__init__(detail)

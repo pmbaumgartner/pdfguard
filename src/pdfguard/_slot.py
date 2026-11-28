@@ -5,6 +5,7 @@ Nothing here imports pypdfium2, so PDFium is never loaded into the calling proce
 """
 
 import io
+import math
 import os
 import pickle
 import threading
@@ -68,6 +69,8 @@ class Limits:
         for name in ("timeout_s", "memory_mib", "max_pixels", "max_text_chars", "max_result_mib"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
+        if not math.isfinite(self.timeout_s):
+            raise ValueError("timeout_s must be finite")  # a call that could last forever would hold no limit
         if self.recycle_mib is not None and not 0 < self.recycle_mib < self.memory_mib:
             # At memory_mib or over, the memory limit would always stop the worker first.
             raise ValueError("recycle_mib must be positive and less than memory_mib")
@@ -248,7 +251,14 @@ class Claims:
 
     def close(self) -> None:
         """Close the document: every thread waiting for a slot, and every one that has a slot but has yet to read
-        through it, raises ValueError. Returns once no call has a slot."""
+        through it, raises ValueError. Returns once no call has a slot.
+
+        In a process forked after the document was opened, it only marks the document closed: a slot claimed at the
+        fork was claimed by a thread of the parent's, which never lets it go here, and the parent may have held the
+        lock."""
+        if os.getpid() != self._owner_pid:
+            self._closed = True
+            return
         with self._condition:
             self._closed = True
             self._condition.notify_all()
@@ -305,10 +315,15 @@ class Slot:
         """`read(method, *arguments)`, which calls a method of pdfguard's own reader in the worker for the page at
         `index`, for a caller that has claimed the slot, as `Document` does.
         Every request through it is made within one time limit and in one worker, and no other request on the
-        slot comes between them."""
-        deadline = self._deadline()
-        worker = self._ready_worker(deadline)
-        yield lambda method, *arguments: self._read(worker, index, deadline, method, *arguments)
+        slot comes between them. A `PdfError` from the call carries `index`, even one from opening the document
+        in a new worker for it."""
+        try:
+            deadline = self._deadline()
+            worker = self._ready_worker(deadline)
+            yield lambda method, *arguments: self._read(worker, deadline, method, *arguments)
+        except PdfError as error:
+            error.index = index
+            raise
 
     def ask(self, op: str, *arguments: Any) -> Any:
         """What the worker answers to a request on its objects: what a `Remote` asks."""
@@ -317,7 +332,7 @@ class Slot:
             # The worker first: one that died since the last call is replaced, and the request then names objects
             # of a worker that is gone, which raises Stale.
             worker = self._ready_worker(deadline)
-            return self._request(worker, None, deadline, (op, *arguments), self._pdf_reply_limit)
+            return self._request(worker, deadline, (op, *arguments), self._pdf_reply_limit)
 
     def remote(self, handle: int, type_name: str) -> Remote:
         """A `Remote` for an object the present worker has kept for the caller."""
@@ -335,10 +350,10 @@ class Slot:
     def _deadline(self) -> float:
         return time.monotonic() + self.limits.timeout_s
 
-    def _read(self, worker: WorkerProcess, index: int | None, deadline: float, method: str, *arguments: Any) -> Any:
-        """What pdfguard's own reader in `worker` gives for the page."""
+    def _read(self, worker: WorkerProcess, deadline: float, method: str, *arguments: Any) -> Any:
+        """What pdfguard's own reader in `worker` gives."""
         reader = self.fixed_remote(READER, "pdfguard._worker._Reader")
-        return self._request(worker, index, deadline, ("call", reader, method, arguments, {}), self._reader_reply_limit)
+        return self._request(worker, deadline, ("call", reader, method, arguments, {}), self._reader_reply_limit)
 
     def _ready_worker(self, deadline: float) -> WorkerProcess:
         """A worker with this document open: the one from the last call, or a
@@ -354,7 +369,7 @@ class Slot:
             # A document given as bytes goes apart from the request, and the worker opens what it receives: the
             # document is never copied, here or there.
             source = pickle.PickleBuffer(self.source) if isinstance(self.source, bytes) else self.source
-            self._read(worker, None, deadline, "open", source, self.password)
+            self._read(worker, deadline, "open", source, self.password)
         except BaseException:
             # A worker without the document open can answer nothing else.
             self._retire()
@@ -387,31 +402,25 @@ class Slot:
         self._live_remotes = 0
         self._dropped.clear()
 
-    def _request(
-        self, worker: WorkerProcess, index: int | None, deadline: float, request: tuple, reply_limit: int
-    ) -> Any:
-        """What the worker answers to `request`, made for the page at `index`, in at most `reply_limit` bytes: a longer
-        answer raises `ResultTooLarge`. A `PdfError` it raises carries the index."""
+    def _request(self, worker: WorkerProcess, deadline: float, request: tuple, reply_limit: int) -> Any:
+        """What the worker answers to `request`, in at most `reply_limit` bytes: a longer answer raises
+        `ResultTooLarge`."""
+        buffer = io.BytesIO()
+        pickler = _RequestPickler(buffer, self)
+        pickler.dump(request)  # raises Stale for an object of a worker that is gone
+        # The worker reads the header first and apart: the reply limit, the handles the caller has dropped, and the
+        # size of each buffer that follows the request, in messages of at most CHUNK bytes.
+        header = pickle.dumps((reply_limit, self._dropped, [len(each) for each in pickler.buffers]))
+        self._dropped = []
+        chunks = (each[start : start + CHUNK] for each in pickler.buffers for start in range(0, len(each), CHUNK))
+        messages = [header + buffer.getbuffer(), *chunks]
         try:
-            buffer = io.BytesIO()
-            pickler = _RequestPickler(buffer, self)
-            pickler.dump(request)  # raises Stale for an object of a worker that is gone
-            # The worker reads the header first and apart: the reply limit, the handles the caller has dropped, and the
-            # size of each buffer that follows the request, in messages of at most CHUNK bytes.
-            header = pickle.dumps((reply_limit, self._dropped, [len(each) for each in pickler.buffers]))
-            self._dropped = []
-            chunks = (each[start : start + CHUNK] for each in pickler.buffers for start in range(0, len(each), CHUNK))
-            messages = [header + buffer.getbuffer(), *chunks]
-            try:
-                # The read limit: past the reply limit, and a MiB for the error that says so, the worker is broken.
-                reply = worker.request(messages, deadline, self.limits.memory_mib * _MIB, reply_limit + _MIB)
-            except BaseException:
-                self._retire()  # request() has ended it
-                raise
-            status, value = _ReplyUnpickler(io.BytesIO(reply), self).load()
-            if status == "raise":
-                raise value
-            return value
-        except PdfError as error:
-            error.index = index
+            # The read limit: past the reply limit, and a MiB for the error that says so, the worker is broken.
+            reply = worker.request(messages, deadline, self.limits.memory_mib * _MIB, reply_limit + _MIB)
+        except BaseException:
+            self._retire()  # request() has ended it
             raise
+        status, value = _ReplyUnpickler(io.BytesIO(reply), self).load()
+        if status == "raise":
+            raise value
+        return value

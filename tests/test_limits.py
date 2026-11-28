@@ -1,5 +1,6 @@
 """What happens to documents that cannot be read, or not within the limits."""
 
+import math
 import os
 import shutil
 import signal
@@ -62,10 +63,10 @@ def failure_of(call: Callable[[], object]) -> pdfguard.PdfError:
 
 @pytest.fixture
 def one_spare() -> Iterator[None]:
-    """A spare worker, kept by `warm(1)` for the test."""
-    pdfguard.warm(1)
+    """A spare worker, kept by `set_spare_workers(1)` for the test."""
+    pdfguard.set_spare_workers(1)
     yield
-    pdfguard.warm(0)
+    pdfguard.set_spare_workers(0)
 
 
 def wait_until(condition: Callable[[], bool], seconds: float) -> bool:
@@ -235,7 +236,7 @@ def test_a_document_takes_a_spare_worker(pdf: Pdfs) -> None:
         assert document.text(0) == "Page one of the report"
     (after,) = workers()  # started in its place
     assert after != spare
-    pdfguard.warm(0)
+    pdfguard.set_spare_workers(0)
     assert wait_until(lambda: footprint(after) == 0, seconds=1)
 
 
@@ -373,6 +374,39 @@ def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf
         assert document.render(0, dpi=144).width == 200
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_a_forked_process_can_close_its_parents_document_while_a_call_of_the_parents_runs(pdf: Pdfs) -> None:
+    document = pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=60))
+    (worker,) = document.worker_pids
+
+    def render() -> None:
+        with suppress(pdfguard.Crashed):  # its worker is killed below
+            document.render(0)
+
+    thread = daemon(render)
+    time.sleep(0.3)  # into the render, which takes seconds
+    child = os.fork()
+    if child == 0:
+        try:
+            signal.alarm(5)  # a close that waits for the parent's call ends the child instead
+            document.close()
+            os._exit(0)
+        finally:
+            os._exit(1)  # failed some other way
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert thread.is_alive()  # the parent's call, which the child's close left alone
+    os.kill(worker, STOP)
+    thread.join(timeout=5)
+    document.close()
+
+
+def test_a_time_limit_that_never_passes_is_refused() -> None:
+    with pytest.raises(ValueError):
+        pdfguard.Limits(timeout_s=math.inf)
+
+
 def test_a_recycle_limit_not_under_the_memory_limit_is_refused() -> None:
     with pytest.raises(ValueError):
         pdfguard.Limits(memory_mib=256, recycle_mib=256)  # the memory limit would always stop it first
@@ -413,3 +447,13 @@ def test_a_file_gone_before_a_new_worker_opens_it_is_the_usual_error(pdf: Pdfs, 
         file.unlink()
         with pytest.raises(FileNotFoundError):
             document.text(0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows changes no file that a process has open")
+def test_a_page_whose_new_worker_cannot_open_the_document_fails_with_its_index(pdf: Pdfs, tmp_path: Path) -> None:
+    file = Path(shutil.copy(pdf("report"), tmp_path))
+    with pdfguard.open(file, limits=RECYCLE_EVERY_CALL) as document:
+        file.write_bytes(b"%PDF-1.7\nDear reader,\n")
+        with pytest.raises(pdfguard.Damaged) as failure:
+            document.text(-1)
+        assert failure.value.index == -1

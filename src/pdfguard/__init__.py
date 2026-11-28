@@ -31,7 +31,7 @@ from pdfguard._errors import (
     TimedOut,
     WorkerLost,
 )
-from pdfguard._process import warm
+from pdfguard._process import set_spare_workers
 from pdfguard._slot import Limits, Remote
 
 open = Document
@@ -53,5 +53,5 @@ __all__ = [
     "TimedOut",
     "WorkerLost",
     "open",
-    "warm",
+    "set_spare_workers",
 ]

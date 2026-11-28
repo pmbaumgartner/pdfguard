@@ -41,7 +41,7 @@ class Outcome:
     failures: list[dict[str, Any]] = field(default_factory=list)
     timings: list[tuple[float, str, int]] = field(default_factory=list)  # seconds, file, page
 
-    def failed(self, path: Path, error: pdfguard.PdfError, **where: Any) -> None:
+    def failed(self, path: Path, error: Exception, **where: Any) -> None:
         self.failures.append({"file": str(path), **where, "error": type(error).__name__, "detail": str(error)})
 
 
@@ -62,7 +62,7 @@ def read(path: Path, limits: pdfguard.Limits, long_edge: int) -> Outcome:
     outcome = Outcome()
     try:
         document = pdfguard.open(path, limits=limits)
-    except pdfguard.PdfError as error:
+    except (pdfguard.PdfError, OSError) as error:  # OSError: a file gone or unreadable
         outcome.document = type(error).__name__
         outcome.failed(path, error)
         return outcome
@@ -81,7 +81,7 @@ def read(path: Path, limits: pdfguard.Limits, long_edge: int) -> Outcome:
             try:
                 document.render(index, long_edge=long_edge)
                 document.text(index)
-            except pdfguard.PdfError as error:
+            except (pdfguard.PdfError, OSError) as error:  # OSError: the file gone, or no room in /dev/shm
                 failed_in_a_row += 1
                 outcome.pages[type(error).__name__] += 1
                 outcome.failed(path, error, page=index)

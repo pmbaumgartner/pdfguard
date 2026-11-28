@@ -82,8 +82,9 @@ neither fallback: it is read without drawing the page, and reads even where draw
 
 ## Errors
 
-Every error is a subclass of `pdfguard.PdfError`. Its `index` is the page's index, as the call was given it,
-for `document.text` and `document.render`, and `None` for anything else.
+A document or page that cannot be read within the limits raises a subclass of `pdfguard.PdfError`. Its `index`
+is the page's index, as the call was given it, for `document.text` and `document.render`, even when what failed
+was opening the document in a new worker for the call, and `None` for anything else.
 
 - `WorkerLost`: the call ended its worker, and the next call starts another. It is one of:
   - `TimedOut`: the call passed `timeout_s`.
@@ -95,9 +96,11 @@ for `document.text` and `document.render`, and `None` for anything else.
 - `ResultTooLarge`: a call on pypdfium2's API gave back more than `max_result_mib`.
 - `Stale`: the object was in a worker that has since been replaced.
 
-A missing or unreadable file raises the usual `OSError`, before any worker starts. Any other exception from a
-call on pypdfium2's API, such as a `ValueError` or a `ctypes.ArgumentError` for a bad argument, is raised in
-your process as it was in the worker. Reading a closed document raises `ValueError`.
+Everything else raises Python's usual errors, which are not `PdfError`s. A missing or unreadable file raises
+`OSError`, when the document is opened and when a new worker opens it again. A page index outside the document
+raises `IndexError`, and reading a closed document raises `ValueError`. Any other exception from a call on
+pypdfium2's API, such as a `ValueError` or a `ctypes.ArgumentError` for a bad argument, is raised in your
+process as it was in the worker.
 
 ## Limits
 
@@ -153,13 +156,16 @@ Each call runs in the worker, under the limits. A result that can be copied come
 numbers, strings, tuples, lists, dicts, Pillow images, numpy arrays. pypdfium2's own objects, and those of
 ctypes, stay in the worker, and you get a `pdfguard.Remote` for each: reading or setting an attribute, calling a
 method, indexing and iterating all happen there. Arguments go the same way: a `Remote` as the object it stands
-for, anything else as a copy.
+for, anything else as a copy. A `Remote` from another document raises `ValueError`.
 
 Where this differs from pypdfium2 in your own process:
 
+- It is for reading: changing the document through `document.pdf` is not supported. A worker can be replaced
+  between any two calls, when it is lost or recycled (`recycle_mib`), and its replacement opens the document as
+  you gave it.
 - A `WorkerLost` takes the worker's objects with it: every page, text page or bitmap you held from it raises
   `Stale`. `document.pdf`, `document.pdfium`, `document.text` and `document.render` go on working, in a new
-  worker that has opened the document again, without the changes you had made to it in memory.
+  worker that has opened the document again.
 - Each call has the time limit to itself, so a page read in three calls may take three times `timeout_s`. A
   method call is two: reading the method, then calling it.
 - A worker is not recycled (`recycle_mib`) while you hold objects from it. Let pages go when you are done with
@@ -169,17 +175,17 @@ Where this differs from pypdfium2 in your own process:
 - The document is opened with `init_forms()` called, so that form fields are drawn. Leave closing it to
   `document.close()`.
 - A bitmap is quicker through `document.render`, which draws into shared memory, than through `page.render()`,
-  which copies it back through a pipe.
+  whose bitmap stays in the worker until `.to_pil()` or `.to_numpy()` copies it back through a pipe.
 
 ## Many small documents, or a few long ones
 
-Starting a worker is most of what opening a small document costs. `pdfguard.warm(2)` keeps two spare workers:
-workers started and idle, for the documents opened next. A document takes a spare when it is opened, or when it
+Starting a worker is most of what opening a small document costs. `pdfguard.set_spare_workers(2)` keeps two spare
+workers from then on: workers started and idle, for the documents opened next. A document takes a spare when it is opened, or when it
 replaces a worker it lost, and another starts in its place. A spare also has PDFium find the system's fonts ahead
 of time, which the first page with text would otherwise wait for. This is the same work, done ahead on a
 processor that would otherwise be idle: it speeds up a loop that reads one document after another, and does
 little for a pool of threads that already keeps every processor busy. Each spare holds about 20 MiB, and
-`pdfguard.warm(0)` ends them.
+`pdfguard.set_spare_workers(0)` ends them.
 
 `pdfguard.open(path, workers=4)` lets four threads read one document at once:
 
@@ -189,9 +195,8 @@ with pdfguard.open("long.pdf", workers=4) as document, ThreadPoolExecutor(4) as 
 ```
 
 The extra workers start when they are first needed. Each opens the document itself and has the limits to
-itself, so four workers may hold four times `memory_mib`. `document.pdf` is the first worker's alone: the others
-read the file as it is on disk, or the bytes it was opened from, without what you changed through `pdf`. With
-one thread reading at a time, every call goes to the first worker, as with `workers=1`.
+itself, so four workers may hold four times `memory_mib`. `document.pdf` is the first worker's alone. With one
+thread reading at a time, every call goes to the first worker, as with `workers=1`.
 
 Separate documents already read in parallel from a thread pool, one worker each: a `Document` waits for its
 worker without holding the interpreter lock.
