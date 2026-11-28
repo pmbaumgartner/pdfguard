@@ -195,7 +195,7 @@ class Document:
         Every call on it, and on whatever it gives back, runs in the worker
         within the limits. What can be copied comes back as itself: numbers,
         text, tuples, lists, dicts, images. pypdfium2's own objects stay in the
-        worker, and what comes back stands for them here, as a `Remote`; after
+        worker, and what comes back stands for them here, as a `Proxy`; after
         the worker is replaced they raise `Stale`, and are to be had again from
         this property, which then gives the document as the new worker opened it.
 
@@ -204,13 +204,13 @@ class Document:
         recycled, and its replacement opens the document as it was given.
         """
         # Typed as what it stands for, so that pypdfium2's names and signatures are checked and completed. It is a
-        # `Remote`, as is every pypdfium2 object it gives; `pdfium` is a module, which no annotation can name.
-        return cast("PdfDocument", self._first.fixed_remote(PDF, "pypdfium2._helpers.document.PdfDocument"))
+        # `Proxy`, as is every pypdfium2 object it gives; `pdfium` is a module, which no annotation can name.
+        return cast("PdfDocument", self._first.fixed_proxy(PDF, "pypdfium2._helpers.document.PdfDocument"))
 
     @property
     def pdfium(self) -> Any:
-        """The `pypdfium2` module in the worker, for its raw API and its other classes, as a `Remote`."""
-        return self._first.fixed_remote(PDFIUM, "builtins.module")
+        """The `pypdfium2` module in the worker, for its raw API and its other classes, as a `Proxy`."""
+        return self._first.fixed_proxy(PDFIUM, "builtins.module")
 
     def _claim_slot(self) -> AbstractContextManager[Slot]:
         """A slot to read a page through, claimed for this call alone: the first that no call has claimed, so that a

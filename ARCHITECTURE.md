@@ -21,12 +21,13 @@ process it runs in. The rest follows from that:
 
 | Word       | What it means here                                                                                      |
 | ---------- | ------------------------------------------------------------------------------------------------------- |
-| call       | One thing the caller does: `Document.text`, `Document.render`, or one operation on a `Remote`.          |
+| call       | One thing the caller does: `Document.text`, `Document.render`, or one operation on a `Proxy`.           |
 | request    | One message to a worker and its reply. A call makes one to three: `open` in a new worker, then its own. |
 | Slot       | A place for one of a document's workers. Workers come and go, and the Slot stays.                       |
-| claim      | A call's hold on a Slot while it runs, so that the calls on one Slot take turns.                        |
+| claim      | A call's lock on a Slot while it runs: a worker answers one request at a time, so calls take turns.     |
 | handle     | The integer a worker keeps an object under, by which the calling process names it.                      |
-| generation | Which of a Slot's workers is the present one. A `Remote` from an earlier one is `Stale`.                |
+| Proxy      | The calling process's stand-in for an object that stays in the worker. What is done to it runs there.   |
+| generation | Which of a Slot's workers is the present one. A `Proxy` from an earlier one is `Stale`.                 |
 | lost       | A worker ended by a request: it passed a limit, died, or sent an unreadable reply. The call fails.      |
 | recycled   | A worker replaced as a call starts, because it holds more than `recycle_mib`. No call fails.            |
 | retired    | What a Slot does to a worker it will not use again: ends it, and raises `generation`.                   |
@@ -38,7 +39,7 @@ process it runs in. The rest follows from that:
 src/pdfguard/
 ├── __init__.py     # the public names; open = Document
 ├── _document.py    # Document and Bitmap: what the caller holds
-├── _slot.py        # Limits; Claims; Slot, one per worker a document may run, refilled when its worker is lost; Remote
+├── _slot.py        # Limits; Claims; Slot, one per worker a document may run, refilled when its worker is lost; Proxy
 ├── _process.py     # WorkerProcess (start, request, kill), the spare workers that set_spare_workers() keeps
 ├── _worker.py      # the worker's main: _Server answers requests, _Reader opens, draws and reads text
 ├── _wire.py        # what both sides share: the channel type, the fixed handles, bytes per pixel
@@ -53,7 +54,7 @@ src/pdfguard/
 flowchart TD
     subgraph caller["calling process (no pypdfium2)"]
         Document -->|"one per worker, up to max_workers="| Slot
-        Remote -->|ask| Slot
+        Proxy -->|ask| Slot
         Claims -.->|"lets one call at a time have a"| Slot
         Slot -->|"a spare, or a new one"| WorkerProcess
         WorkerProcess --> watchdog["its watchdog thread"]
@@ -110,12 +111,12 @@ calling process → worker
   message 1      pickle(header) + pickle(request)
                    header  = (reply limit, handles the caller has dropped, size of each buffer that follows)
                    request = (op, *arguments)
-                     # a Remote goes as its handle, a PickleBuffer as its place among the buffers
+                     # a Proxy goes as its handle, a PickleBuffer as its place among the buffers
   messages 2…    each buffer, in messages of at most CHUNK (1 MiB)
 
 worker → calling process
   one message    pickle(("ok", value)) or pickle(("raise", error)), in at most the reply limit
-                   # an object that stays in the worker goes as (handle, type name), and comes out as a Remote
+                   # an object that stays in the worker goes as (handle, type name), and comes out as a Proxy
 ```
 
 The header is a pickle of its own, ahead of the request, so the worker has the reply limit and the dropped handles
@@ -231,10 +232,15 @@ none is a SIGBUS in the process that made it, the caller's own when it whitens t
 page is taken with `posix_fallocate` before the segment is touched: a full `/dev/shm` raises `OSError` from
 `render`, and the document reads on.
 
-## Remote objects and handles
+## Proxies and handles
+
+`document.text` and `document.render` give values that are copied to the calling process. `document.pdf` gives the
+rest of pypdfium2, whose objects cannot be: each wraps a pointer into PDFium's memory in the worker, and unpickling
+one would load PDFium in the calling process. So the worker keeps such an object and sends back a number for it,
+its handle, and the calling process holds a `Proxy`, which passes on to the worker whatever is done to it.
 
 The worker keeps its objects in a dict keyed by integer handle. Three handles are fixed (`_wire.py`) and mean the
-same object in every worker, so the caller's Remotes for them survive a worker being replaced:
+same object in every worker, so the caller's Proxies for them survive a worker being replaced:
 
 ```text
 READER = 0   pdfguard's _Reader
@@ -246,21 +252,21 @@ FIRST  = 3+  anything else a reply handed out, kept by that worker only
 When the worker pickles a reply, `_ReplyPickler.persistent_id` keeps some objects in the worker instead of copying
 them: modules, generators, bound methods, and anything from `pypdfium2` or `ctypes`. Each becomes a
 `(handle, type name)`. If the whole result cannot be pickled, the worker keeps all of it. In the calling process,
-`_ReplyUnpickler.persistent_load` turns each handle into a `Remote`.
+`_ReplyUnpickler.persistent_load` turns each handle into a `Proxy`.
 
-A Remote has one attribute of its own, `_pdfguard`, a `_Location(slot, handle, generation, type_name)` whose
+A Proxy has one attribute of its own, `_pdfguard`, a `_Location(slot, handle, generation, type_name)` whose
 `generation` is None for a fixed handle. Everything else done to it goes to the worker as an op: `get`, `set`,
 `call`, `bool`, `len`, `iter`, `next`, `getitem`, `setitem` or `delitem`. `with` calls `__enter__` and `__exit__`,
-and reading a method gives a Remote for the bound method, kept by that worker.
+and reading a method gives a Proxy for the bound method, kept by that worker.
 
-Arguments are pickled the same way in reverse: `_RequestPickler.persistent_id` sends a Remote as its handle. That
-handle is checked against the present `generation` first. A Remote from a replaced worker raises `Stale` before
+Arguments are pickled the same way in reverse: `_RequestPickler.persistent_id` sends a Proxy as its handle. That
+handle is checked against the present `generation` first. A Proxy from a replaced worker raises `Stale` before
 anything is sent.
 
 The caller lets go of handles lazily, because a finalizer can run at any moment, in any thread, even while another
-request holds the pipe. So a `weakref.finalize` on each Remote only appends `(generation, handle)` to `_collected`.
+request holds the pipe. So a `weakref.finalize` on each Proxy only appends `(generation, handle)` to `_collected`.
 The next call (`_count_collected()`) moves the entries for the present worker to `_dropped`, which the next
-request's header carries, and the worker deletes them before it answers. `Slot._live_remotes` counts the Remotes
+request's header carries, and the worker deletes them before it answers. `Slot._live_proxies` counts the Proxies
 still held, which is what keeps a worker from being recycled out from under them.
 
 ## Replacing a worker
@@ -276,12 +282,12 @@ stateDiagram-v2
     ready --> busy: a request
     busy --> ready: its reply, a value or an error to raise
     busy --> empty: lost (TimedOut, MemoryExceeded or Crashed)
-    ready --> empty: the next call finds it exited, or over recycle_mib with no Remote held
+    ready --> empty: the next call finds it exited, or over recycle_mib with no Proxy held
     ready --> [*]: Document.close()
 ```
 
 Every arrow back to `empty` is `Slot._retire()`, which ends the worker and raises the Slot's `generation`, once for
-each worker (a Slot between workers has none to retire). From then on, a Remote for one of that worker's objects
+each worker (a Slot between workers has none to retire). From then on, a Proxy for one of that worker's objects
 raises `Stale`.
 
 `Slot._ready_worker()` runs at the start of every call. It asks `claims.check_usable()` (ValueError if the document
@@ -300,10 +306,13 @@ starts another in its place. `atexit` calls `set_spare_workers(0)`.
 
 ## Several workers for one document
 
-One `Claims` per document, shared by all its Slots, keeps the only account of which Slots are claimed and whether
-the document is closed, under its own Condition. `text` and `render` claim any Slot through `_claim_slot()`. A call
-through `pdf` or `pdfium` always goes to the first Slot, and waits in `Slot._claim()` for that one. Both go through
-`Claims.claim(pick)`:
+A worker answers one request at a time, on one pipe, so a call claims its Slot while it runs, and the calls on a
+Slot take turns. In the usual words, a document's Slots are a pool, and to claim one is to acquire it. A lock on
+each Slot would not do: `text` and `render` want whichever Slot is free, and a thread cannot wait on several locks
+at once. So one `Claims` per document, shared by all its Slots, keeps the only account of which Slots are claimed
+and whether the document is closed, under its own Condition. `text` and `render` claim any Slot through
+`_claim_slot()`. A call through `pdf` or `pdfium` always goes to the first Slot, and waits in `Slot._claim()` for
+that one. Both go through `Claims.claim(pick)`:
 
 ```text
 Claims.claim(pick)                  # under the Condition
@@ -356,7 +365,7 @@ changed by reading only its module or its class:
 - A method or attribute of an internal class starts with an underscore if nothing outside its class uses it. A
   method the calling process calls by name in the worker, such as `_Reader.text`, is used outside.
 - On a public class, everything that is not part of the documented API starts with an underscore, even what other
-  modules use, such as `Remote._pdfguard`.
+  modules use, such as `Proxy._pdfguard`.
 - Names that Python or a base class fixes, such as dunders and `persistent_id`, stay as they are.
 
 A name that gains a use outside its module or class loses its underscore, and one that loses its last such use

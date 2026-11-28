@@ -158,9 +158,9 @@ with pdfguard.open("report.pdf") as document:
 
 Each call runs in the worker, under the limits. A result that can be copied comes to your process as itself:
 numbers, strings, tuples, lists, dicts, Pillow images, numpy arrays. pypdfium2's own objects, and those of
-ctypes, stay in the worker, and you get a `pdfguard.Remote` for each: reading or setting an attribute, calling a
-method, indexing and iterating all happen there. Arguments go the same way: a `Remote` as the object it stands
-for, anything else as a copy. A `Remote` from another document raises `ValueError`.
+ctypes, stay in the worker, and you get a `pdfguard.Proxy` for each: reading or setting an attribute, calling a
+method, indexing and iterating all happen there. Arguments go the same way: a `Proxy` as the object it stands
+for, anything else as a copy. A `Proxy` from another document raises `ValueError`.
 
 Where this differs from pypdfium2 in your own process:
 
@@ -174,7 +174,7 @@ Where this differs from pypdfium2 in your own process:
   method call is two: reading the method, then calling it.
 - A worker is not recycled (`recycle_mib`) while you hold objects from it. Let pages go when you are done with
   them.
-- `isinstance(page, pypdfium2.PdfPage)` is false. `isinstance(page, pdfguard.Remote)` is true, and is false of
+- `isinstance(page, pypdfium2.PdfPage)` is false. `isinstance(page, pdfguard.Proxy)` is true, and is false of
   anything that was copied. An object you pass in, such as a buffer to save into, reaches the worker as a copy.
 - The document is opened with `init_forms()` called, so that form fields are drawn. Leave closing it to
   `document.close()`.

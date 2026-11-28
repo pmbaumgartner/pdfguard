@@ -32,7 +32,7 @@ from pdfguard._errors import (
     WorkerLost,
 )
 from pdfguard._process import set_spare_workers
-from pdfguard._slot import Limits, Remote
+from pdfguard._slot import Limits, Proxy
 
 open = Document
 
@@ -46,7 +46,7 @@ __all__ = [
     "Limits",
     "MemoryExceeded",
     "PdfError",
-    "Remote",
+    "Proxy",
     "ResultTooLarge",
     "Stale",
     "TextTooLong",

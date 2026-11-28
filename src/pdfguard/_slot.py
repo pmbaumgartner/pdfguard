@@ -1,5 +1,5 @@
 """A document read through one worker after another: its limits, the slot that holds the worker and the
-objects the caller holds from it, and the `Remote`s that stand for those objects.
+objects the caller holds from it, and the proxies that stand for those objects.
 
 Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
 """
@@ -30,7 +30,7 @@ class Limits:
     """What reading one document may cost.
 
     A call is one thing the caller does: `Document.text`, `Document.render`,
-    or one operation on a `Remote`. It can make several requests of the
+    or one operation on a `Proxy`. It can make several requests of the
     worker, each a message and its reply, such as having a new worker open
     the document first.
 
@@ -93,7 +93,7 @@ class _Resources:
 
 
 class _Location(NamedTuple):
-    """Where the object behind a `Remote` is."""
+    """Where the object behind a `Proxy` is."""
 
     slot: "Slot"
     handle: int
@@ -101,10 +101,11 @@ class _Location(NamedTuple):
     type_name: str
 
 
-class Remote:
-    """An object in a document's worker: the pypdfium2 module, the document as
-    pypdfium2 has it, or anything a call on those gave back that could not be
-    copied here. `isinstance(value, pdfguard.Remote)` tells it from a copy.
+class Proxy:
+    """What the caller holds for an object in a document's worker: the pypdfium2
+    module, the document as pypdfium2 has it, or anything a call on those gave
+    back that could not be copied here. `isinstance(value, pdfguard.Proxy)`
+    tells it from a copy.
 
     Reading an attribute, setting one, calling, indexing and iterating all
     happen in the worker, each as one call within the document's limits.
@@ -169,13 +170,13 @@ class Remote:
         _ask(self, "delitem", key)
 
 
-def _ask(remote: Remote, op: str, *arguments: Any) -> Any:
-    """What the worker answers to the operation `op` on the object behind `remote`."""
-    return remote._pdfguard.slot.ask(op, remote, *arguments)
+def _ask(proxy: Proxy, op: str, *arguments: Any) -> Any:
+    """What the worker answers to the operation `op` on the object behind `proxy`."""
+    return proxy._pdfguard.slot.ask(op, proxy, *arguments)
 
 
 class _RequestPickler(pickle.Pickler):
-    """Pickles a request: a `Remote` goes in as the worker's handle to its object, and a `pickle.PickleBuffer` as
+    """Pickles a request: a `Proxy` goes in as the worker's handle to its object, and a `pickle.PickleBuffer` as
     the place of its bytes among `buffers`, which are sent after the request."""
 
     def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
@@ -188,7 +189,7 @@ class _RequestPickler(pickle.Pickler):
         if type(obj) is pickle.PickleBuffer:
             self.buffers.append(obj.raw())
             return "buffer", len(self.buffers) - 1
-        if type(obj) is not Remote:
+        if type(obj) is not Proxy:
             return None
         location = obj._pdfguard
         if location.slot is not self._slot:
@@ -199,15 +200,15 @@ class _RequestPickler(pickle.Pickler):
 
 
 class _ReplyUnpickler(pickle.Unpickler):
-    """Unpickles a reply: a handle comes out as a `Remote` for the object the worker keeps under it."""
+    """Unpickles a reply: a handle comes out as a `Proxy` for the object the worker keeps under it."""
 
     def __init__(self, file: io.BytesIO, slot: "Slot") -> None:
         super().__init__(file)
         self._slot = slot
 
     @override
-    def persistent_load(self, pid: tuple[int, str]) -> Remote:
-        return self._slot.remote(*pid)
+    def persistent_load(self, pid: tuple[int, str]) -> Proxy:
+        return self._slot.proxy(*pid)
 
 
 class Claims:
@@ -287,8 +288,8 @@ class Slot:
         self._resources = _Resources()
         self._finalizer = weakref.finalize(self, self._resources.close)
         self.generation = 0  # which worker is the present one: it changes whenever a worker is retired
-        self._live_remotes = 0
-        # (generation, handle) of each Remote collected since the last call
+        self._live_proxies = 0
+        # (generation, handle) of each Proxy collected since the last call
         self._collected: deque[tuple[int, int]] = deque()
         self._dropped: list[int] = []  # handles the present worker has yet to be told are dropped
 
@@ -323,7 +324,7 @@ class Slot:
             raise
 
     def ask(self, op: str, *arguments: Any) -> Any:
-        """What the worker answers to a request on its objects: what a `Remote` asks."""
+        """What the worker answers to a request on its objects: what a `Proxy` asks."""
         with self._claim():
             deadline = self._deadline()
             # The worker first: one that died since the last call is replaced, and the request then names objects
@@ -331,25 +332,25 @@ class Slot:
             worker = self._ready_worker(deadline)
             return self._request(worker, deadline, (op, *arguments), self._pdf_reply_limit)
 
-    def remote(self, handle: int, type_name: str) -> Remote:
-        """A `Remote` for an object the present worker has kept for the caller."""
-        remote = Remote(_Location(self, handle, self.generation, type_name))
+    def proxy(self, handle: int, type_name: str) -> Proxy:
+        """A `Proxy` for an object the present worker has kept for the caller."""
+        proxy = Proxy(_Location(self, handle, self.generation, type_name))
         # The finalizer may run at any moment, in any thread: it only leaves a note for the next call.
-        weakref.finalize(remote, self._collected.append, (self.generation, handle))
-        self._live_remotes += 1
-        return remote
+        weakref.finalize(proxy, self._collected.append, (self.generation, handle))
+        self._live_proxies += 1
+        return proxy
 
-    def fixed_remote(self, handle: int, type_name: str) -> Remote:
-        """A `Remote` for an object that every worker keeps under the fixed handle `handle`, of the type named
+    def fixed_proxy(self, handle: int, type_name: str) -> Proxy:
+        """A `Proxy` for an object that every worker keeps under the fixed handle `handle`, of the type named
         `type_name`."""
-        return Remote(_Location(self, handle, None, type_name))
+        return Proxy(_Location(self, handle, None, type_name))
 
     def _deadline(self) -> float:
         return time.monotonic() + self.limits.timeout_s
 
     def _read(self, worker: WorkerProcess, deadline: float, method: str, *arguments: Any) -> Any:
         """What pdfguard's own reader in `worker` gives."""
-        reader = self.fixed_remote(READER, "pdfguard._worker._Reader")
+        reader = self.fixed_proxy(READER, "pdfguard._worker._Reader")
         return self._request(worker, deadline, ("call", reader, method, arguments, {}), self._reader_reply_limit)
 
     def _ready_worker(self, deadline: float) -> WorkerProcess:
@@ -374,18 +375,18 @@ class Slot:
         return worker
 
     def _count_collected(self) -> None:
-        """Count out the present worker's `Remote`s collected since the last call, and have it told to drop their
+        """Count out the present worker's proxies collected since the last call, and have it told to drop their
         objects."""
         while self._collected:
             generation, handle = self._collected.popleft()
             if generation == self.generation:
-                self._live_remotes -= 1
+                self._live_proxies -= 1
                 self._dropped.append(handle)
 
     def _keeps(self, worker: WorkerProcess) -> bool:
         """Whether the present worker serves the next call: it has not exited, and holds no more than the recycle
         limit, unless the caller holds objects of its."""
-        return worker.process.poll() is None and (worker.footprint <= self._recycle_bytes or self._live_remotes > 0)
+        return worker.process.poll() is None and (worker.footprint <= self._recycle_bytes or self._live_proxies > 0)
 
     def _retire(self) -> None:
         """End the present worker, if it has not ended, and with it every object the caller holds from it. A slot
@@ -396,7 +397,7 @@ class Slot:
         worker.kill()
         self._resources.worker = None
         self.generation += 1
-        self._live_remotes = 0
+        self._live_proxies = 0
         self._dropped.clear()
 
     def _request(self, worker: WorkerProcess, deadline: float, request: tuple, reply_limit: int) -> Any:
