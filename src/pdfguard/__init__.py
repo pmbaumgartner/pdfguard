@@ -1,7 +1,7 @@
 """Read PDFs with pypdfium2 without letting one take the calling process down.
 
 PDFium runs in worker processes, one for each open document unless it is opened
-with more (`workers=`), each under a time limit and a memory limit. A document
+with more (`max_workers=`), each under a time limit and a memory limit. A document
 or page that cannot be read within them raises a `PdfError`; the document's
 other pages stay readable.
 

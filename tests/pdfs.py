@@ -104,6 +104,13 @@ def form() -> bytes:
     return pdf.finish(b"/AcroForm << /Fields [%d 0 R] >>" % field)
 
 
+def ribbon() -> bytes:
+    """One blank page of 1,000 points by 1."""
+    pdf = Pdf()
+    pdf.page(b"", box=(1000, 1))
+    return pdf.finish()
+
+
 def poster() -> bytes:
     """One page of 9,600 points square: at 300 dpi, a bitmap of 1.6 gigapixels."""
     pdf = Pdf()

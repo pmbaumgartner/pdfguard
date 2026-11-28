@@ -65,26 +65,30 @@ class Document:
     """An open PDF, read through a worker process of its own.
 
     `source` is a file's path, or the document itself as `bytes`, which
-    every worker is given a copy of.
+    every worker is given a copy of. Every worker opens a path for itself,
+    so the file must stay as it is while the document is open: to read it
+    as it is now, whatever becomes of the file, give its bytes.
 
     `text` and `render` are pdfguard's own: they take a page's index, and
     work whatever became of the worker before. `pdf` is the document as
     pypdfium2 has it, for everything else; its calls run under the same
     limits, but what they give back is lost with the worker.
 
-    `workers` is how many worker processes may read the document at once: that
-    many threads can call `text` and `render` side by side. The others start
-    when they are first needed, each opens the document itself, and each has
-    the limits to itself. `pdf` is the first worker's alone (or, once that
-    one is lost, its replacement's); with one thread reading at a time, every
-    call goes to the first.
+    `max_workers` is how many worker processes may read the document at
+    once: that many threads can call `text` and `render` side by side. The
+    others start when they are first needed, each opens the document itself,
+    and each has the limits to itself. `pdf` is the first worker's alone (or,
+    once that one is lost, its replacement's); with one thread reading at a
+    time, every call goes to the first.
 
     Every call that reaches the worker raises a `PdfError` when the document
     or page cannot be read within the limits; the document stays usable, and
     the next call starts a fresh worker if the last one was lost. Pages are
-    numbered from 0, and a negative index counts from the end. A document may
-    be shared between threads, which take turns, but not with a process forked
-    after it was opened: there every call raises RuntimeError.
+    numbered from 0, and a negative index counts from the end; `len()` is how
+    many there are, counted once as the document is opened, and asks no
+    worker. A document may be shared between threads, which take turns, but
+    not with a process forked after it was opened: there every call raises
+    RuntimeError.
     """
 
     def __init__(
@@ -93,24 +97,26 @@ class Document:
         *,
         password: str | None = None,
         limits: Limits | None = None,
-        workers: int = 1,
+        max_workers: int = 1,
     ):
-        workers = operator.index(workers)
-        if workers < 1:
-            raise ValueError("workers must be at least 1")
+        max_workers = operator.index(max_workers)
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
         source = source if isinstance(source, bytes) else os.path.abspath(os.fspath(source))
         if isinstance(source, str):
             # A file that cannot be read at all fails here, without a worker started for it.
             with open(source, "rb"):
                 pass
-        self._workers = workers
+        self._max_workers = max_workers
         self._claims = Claims()
         self._first = Slot(source, password, limits or Limits(), self._claims)  # `pdf`'s
         # A slot for each worker, the first first: the others are made when `text` or `render` first needs them.
         # A tuple, replaced as it grows, so that it can be read without the lock.
         self._slots: tuple[Slot, ...] = (self._first,)
         try:
-            self._first.open()
+            # The first call, made now, where a later one would otherwise: it starts the worker, which opens the
+            # document, and counts the pages once, for `len()`.
+            self._page_count = len(self.pdf)
         except BaseException:
             self.close()
             raise
@@ -122,8 +128,8 @@ class Document:
         self.close()
 
     def __len__(self) -> int:
-        # Asked of the first worker, and so can raise as any call can.
-        return len(self.pdf)
+        # As counted when the document was opened: no worker is asked, so it cannot fail.
+        return self._page_count
 
     def close(self) -> None:
         """End the document's workers. Reading a closed document raises ValueError."""
@@ -209,13 +215,13 @@ class Document:
     def _claim_slot(self) -> AbstractContextManager[Slot]:
         """A slot to read a page through, claimed for this call alone: the first that no call has claimed, so that a
         caller with one thread keeps to one worker, or a new one, of which there come to be as
-        many as are needed at once, up to `workers`; or, when there can be no other, the first to be let go."""
+        many as are needed at once, up to `max_workers`; or, when there can be no other, the first to be let go."""
         return self._claims.claim(self._free_slot)
 
     def _free_slot(self, claimed: Set[Slot]) -> Slot | None:
         """The first slot not in `claimed`, or a new one if there can be another; None if neither."""
         slot = next((slot for slot in self._slots if slot not in claimed), None)
-        if slot is None and len(self._slots) < self._workers:
+        if slot is None and len(self._slots) < self._max_workers:
             # It starts its worker in the call that first reads through it, within that call's time limit.
             slot = Slot(self._first.source, self._first.password, self._first.limits, self._claims)
             self._slots = (*self._slots, slot)

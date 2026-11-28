@@ -41,7 +41,7 @@ gains one.
 ```mermaid
 flowchart LR
     subgraph caller["calling process (no pypdfium2)"]
-        Document -->|"one per worker, up to workers="| Slot
+        Document -->|"one per worker, up to max_workers="| Slot
         Remote -->|ask| Slot
         Slot --> WorkerProcess
     end
@@ -55,7 +55,8 @@ flowchart LR
 ```
 
 - **Document** claims a Slot that no other call has, checks arguments and works out sizes for a bitmap. It holds no
-  worker itself.
+  worker itself. Its first call, as it opens, asks the first worker for the page count, which `len()` then answers
+  from without a worker.
 - **Slot** owns one worker at a time. It replaces a worker that is lost and gives each call its deadline. It
   also tracks which objects the caller holds from the present worker.
 - **WorkerProcess** sends one request and waits for the reply, while its watchdog kills the worker if the worker
@@ -68,7 +69,7 @@ flowchart LR
 
 ```text
 Document.text(index)
-  _claim_slot()                           # claims the first Slot no call has, or a new one while there are fewer than workers=
+  _claim_slot()                           # claims the first Slot no call has, or a new one while there are fewer than max_workers=
   Slot.reading(index)                     # one deadline for the whole call, from here; a PdfError from it gets index
     _ready_worker(deadline)               # the last worker, or a replacement (see "Replacing a worker")
       take_worker()                       # a spare from set_spare_workers(), or a new WorkerProcess
@@ -274,7 +275,7 @@ under its own Condition. `text` and `render` claim any Slot through `_claim_slot
 Claims.claim(pick)                  # under the Condition
   until pick(claimed) gives a Slot, wait to be notified; check_usable() before each pick
     Document._free_slot             # the first Slot in list order that is not claimed, or, if there is none
-                                    # and there are fewer than workers=, a new Slot (its worker starts on first use)
+                                    # and there are fewer than max_workers=, a new Slot (its worker starts on first use)
     Slot._claim                     # this Slot, if it is not claimed
   on leaving: remove it from claimed, notify_all   # some wait for this Slot, others for any
 ```

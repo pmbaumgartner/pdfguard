@@ -74,15 +74,6 @@ def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) ->
         assert document.worker_pids != worker
 
 
-def test_pages_added_through_pypdfium2_are_the_documents(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("report")) as document:
-        document.pdf.new_page(100, 50)
-        assert len(document) == 4
-        bitmap = document.render(3)
-        assert (bitmap.width, bitmap.height) == (100, 50)
-        assert document.text(3) == ""
-
-
 def test_an_attribute_reads_as_the_worker_has_it_even_set_over_a_method(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("report")) as document:
         label = document.pdf.get_page_label

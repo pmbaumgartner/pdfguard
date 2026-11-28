@@ -155,7 +155,7 @@ def test_a_worker_that_crashes_fails_its_page_and_the_rest_reads(pdf: Pdfs) -> N
 
 
 def test_a_document_with_two_workers_reads_a_page_while_another_is_drawn(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=60), workers=2) as document:
+    with pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=60), max_workers=2) as document:
 
         def render() -> None:
             with suppress(pdfguard.PdfError):  # its worker is killed below
@@ -173,7 +173,7 @@ def test_a_document_with_two_workers_reads_a_page_while_another_is_drawn(pdf: Pd
 
 
 def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(pdf: Pdfs) -> None:
-    document = pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1), workers=2)
+    document = pdfguard.open(pdf("gallery"), limits=pdfguard.Limits(timeout_s=1), max_workers=2)
     closed: list[ValueError] = []
 
     def render() -> None:
@@ -199,7 +199,7 @@ def test_closing_a_document_ends_the_wait_of_every_thread_waiting_for_a_worker(p
 
 def test_a_page_waiting_for_a_worker_takes_the_first_one_let_go(pdf: Pdfs) -> None:
     # Closed only once every call has ended, since closing waits for them.
-    document = pdfguard.open(pdf("report"), limits=pdfguard.Limits(timeout_s=30), workers=2)
+    document = pdfguard.open(pdf("report"), limits=pdfguard.Limits(timeout_s=30), max_workers=2)
     (first,) = document.worker_pids
 
     def through_pdf() -> None:

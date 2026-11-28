@@ -78,9 +78,8 @@ def test_a_render_over_the_pixel_limit_comes_back_smaller(pdf: Pdfs) -> None:
 
 def test_a_render_of_a_thin_page_stays_within_the_pixel_limit(pdf: Pdfs) -> None:
     # Shrunk to fit, the short edge still rounds up to one pixel, and the long edge gives way for it.
-    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(max_pixels=100)) as document:
-        document.pdf.new_page(1000, 1)
-        bitmap = document.render(3)
+    with pdfguard.open(pdf("ribbon"), limits=pdfguard.Limits(max_pixels=100)) as document:
+        bitmap = document.render(0)
     assert (bitmap.width, bitmap.height) == (100, 1)
 
 

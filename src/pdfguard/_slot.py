@@ -267,9 +267,9 @@ class Claims:
 
 
 class Slot:
-    """One of a document's `workers`: the place that one worker process after another fills, each replacing
-    the last when it is lost. It holds the present worker and the objects the caller holds from it. A call claims
-    it through `claims`, the document's account, while the call runs."""
+    """A place for one of a document's workers, of which it has up to `max_workers`: one worker process after
+    another fills it, each replacing the last when it is lost. It holds the present worker and the objects the
+    caller holds from it. A call claims it through `claims`, the document's account, while the call runs."""
 
     def __init__(self, source: str | bytes, password: str | None, limits: Limits, claims: Claims) -> None:
         self.source = source  # the file's absolute path, or the document itself
@@ -289,11 +289,6 @@ class Slot:
         # (generation, handle) of each Remote collected since the last call
         self._collected: deque[tuple[int, int]] = deque()
         self._dropped: list[int] = []  # handles the present worker has yet to be told are dropped
-
-    def open(self) -> None:
-        """Start the worker and have it open the document now, where the first call would otherwise."""
-        with self._claim():
-            self._ready_worker(self._deadline())
 
     def end_worker(self) -> None:
         """End the present worker. Only once `Claims.close` has returned: a call still running on the slot would

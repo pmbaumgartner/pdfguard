@@ -32,11 +32,13 @@ with pdfguard.open("report.pdf") as document:
 ```
 
 `pdfguard.open` takes a path, or a document you already hold as `bytes` (`pdfguard.open(response.content)`),
-of which each worker is given a copy. An encrypted document needs `password=`.
+of which each worker is given a copy. An encrypted document needs `password=`. Every worker opens a path for
+itself, so the file must not change while the document is open: to read it as it is now, whatever becomes of the
+file, give its bytes (`pdfguard.open(Path("report.pdf").read_bytes())`).
 
 Pages are read by index, not by iterating over page objects as in pypdfium2: a page object belongs to its worker
 and is lost with it, while an index reads the same page in the worker that replaces it. A negative index counts
-from the end. `len(document)` asks the worker, so it can fail as any call can.
+from the end. `len(document)` is counted once, when the document is opened: it asks no worker, and cannot fail.
 
 ## Text and bitmaps
 
@@ -100,7 +102,9 @@ Everything else raises Python's usual errors, which are not `PdfError`s. A missi
 `OSError`, when the document is opened and when a new worker opens it again. A page index outside the document
 raises `IndexError`, and reading a closed document raises `ValueError`. Any other exception from a call on
 pypdfium2's API, such as a `ValueError` or a `ctypes.ArgumentError` for a bad argument, is raised in your
-process as it was in the worker.
+process as it was in the worker. The exceptions are an error that cannot be copied to your process (it is
+pypdfium2's own, carries a pypdfium2 object, or cannot be pickled), which is raised as a `RuntimeError` that
+names it, and an error over `max_result_mib`, which is raised as `ResultTooLarge`.
 
 ## Limits
 
@@ -187,16 +191,16 @@ processor that would otherwise be idle: it speeds up a loop that reads one docum
 little for a pool of threads that already keeps every processor busy. Each spare holds about 20 MiB, and
 `pdfguard.set_spare_workers(0)` ends them.
 
-`pdfguard.open(path, workers=4)` lets four threads read one document at once:
+`pdfguard.open(path, max_workers=4)` lets four threads read one document at once:
 
 ```python
-with pdfguard.open("long.pdf", workers=4) as document, ThreadPoolExecutor(4) as pool:
+with pdfguard.open("long.pdf", max_workers=4) as document, ThreadPoolExecutor(4) as pool:
     bitmaps = list(pool.map(document.render, range(len(document))))
 ```
 
 The extra workers start when they are first needed. Each opens the document itself and has the limits to
 itself, so four workers may hold four times `memory_mib`. `document.pdf` is the first worker's alone. With one
-thread reading at a time, every call goes to the first worker, as with `workers=1`.
+thread reading at a time, every call goes to the first worker, as with `max_workers=1`.
 
 Separate documents already read in parallel from a thread pool, one worker each: a `Document` waits for its
 worker without holding the interpreter lock.
