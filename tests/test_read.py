@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import RECYCLE_EVERY_CALL, Pdfs
+from conftest import NEW_WORKER_AFTER_OPENING, Pdfs
 
 import pdfguard
 
@@ -104,7 +104,7 @@ def test_a_negative_index_counts_from_the_end(pdf: Pdfs) -> None:
 
 
 def test_a_document_opens_from_its_bytes(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("report").read_bytes(), limits=RECYCLE_EVERY_CALL) as document:
+    with pdfguard.open(pdf("report").read_bytes(), limits=NEW_WORKER_AFTER_OPENING) as document:
         first = document.worker_pids
         assert document.text(0) == "Page one of the report"
         assert document.worker_pids != first
@@ -123,7 +123,7 @@ def test_a_path_back_out_of_a_linked_directory_opens_the_file_the_os_finds(pdf: 
 
 
 def test_a_document_that_needs_a_password_opens_with_it_in_every_worker(encrypted: Path) -> None:
-    with pdfguard.open(encrypted, password="secret", limits=RECYCLE_EVERY_CALL) as document:
+    with pdfguard.open(encrypted, password="secret", limits=NEW_WORKER_AFTER_OPENING) as document:
         first = document.worker_pids
         assert document.text(0) == ""
         assert document.worker_pids != first

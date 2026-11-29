@@ -29,7 +29,7 @@ process it runs in. The rest follows from that:
 | Proxy      | The calling process's stand-in for an object that stays in the worker. What is done to it runs there.   |
 | generation | Which of a Slot's workers is the present one. A `Proxy` from an earlier one is `Stale`.                 |
 | lost       | A worker ended by a request: it passed a limit, died, or sent an unreadable reply. The call fails.      |
-| recycled   | A worker replaced as a call starts, because it holds more than `recycle_mib`. No call fails.            |
+| recycled   | A worker replaced as a call starts, because it holds more than it may be kept with. No call fails.     |
 | retired    | What a Slot does to a worker it will not use again: ends it, and raises `generation`.                   |
 | spare      | A worker started ahead of any document, kept by `set_spare_workers()` for the next one.                 |
 
@@ -156,8 +156,9 @@ The last look, at `unwatch`, is what holds a reply that comes before the next sa
 watchdog thread ends with its worker, or once no request has come for a second (`_IDLE_S`), so that a process
 holding only spares or idle documents has no thread of pdfguard's when it forks.
 
-The deadline starts once the call has claimed its Slot. Time spent waiting for another thread's call on the same
-Slot is not counted.
+A call that needs a new worker has two deadlines, each `timeout_s` long: one for `take_worker()` and the `open`
+request, from once the call has claimed its Slot, and the call's own, from once the worker is ready. Time spent
+waiting for another thread's call on the same Slot is not counted.
 
 Every exception that leaves `request` kills the worker first, so a worker never outlives a failed call.
 `Slot._request` then retires it (see [Replacing a worker](#replacing-a-worker)), and the next call starts a new
@@ -289,7 +290,7 @@ stateDiagram-v2
     ready --> busy: a request
     busy --> ready: its reply, a value or an error to raise
     busy --> empty: lost (TimedOut, MemoryExceeded or Crashed)
-    ready --> empty: the next call finds it exited, or over recycle_mib with no Proxy held
+    ready --> empty: the next call finds it exited, or over its keep limit and not kept for Proxies
     ready --> [*]: Document.close()
 ```
 
@@ -299,8 +300,20 @@ raises `Stale`.
 
 `Slot._ready_worker()` runs at the start of every call. It asks `claims.check_usable()` (ValueError if the document
 is closed, RuntimeError in a forked child), then keeps the present worker (`_keeps()`) if that has not exited and
-either holds at most `recycle_mib` or has objects the caller holds. Otherwise it retires it and takes another,
-which opens the document.
+holds at most its keep limit. Otherwise it retires it and takes another, which opens the document.
+
+A worker over its keep limit is still kept while the caller holds Proxies of it, up to halfway from the keep limit
+to `memory_mib`. A Proxy the caller has dropped may sit in a reference cycle, which only the garbage collector
+frees. So the first time a worker would be kept for Proxies, `_keeps()` runs `gc.collect()` and counts again.
+If the worker then runs out of memory, `_request` adds to the `MemoryExceeded` how many Proxies it was kept for.
+
+Normally the keep limit is `recycle_mib`. One case needs a higher limit. To load a page, PDFium first reads every
+page before it and keeps them in memory. A worker reading near the end of a long document therefore holds a lot of
+memory, and any new worker would soon hold just as much. Replacing it would only make every call reopen the document
+and reload those pages.
+
+`_keeps()` recognises this case after a new worker's first call. If the worker replaced one that held too much, and
+it is itself already over `recycle_mib`, its keep limit is raised to halfway between what it holds and `memory_mib`.
 
 Starting a worker (`WorkerProcess.__init__`) runs `python -P -m pdfguard._worker FD`, passing one end of a
 `multiprocessing.Pipe` as an inherited descriptor (or a listed inheritable handle on Windows). The worker is also

@@ -133,6 +133,15 @@ def explosive() -> bytes:
     return pdf.finish()
 
 
+def tome() -> bytes:
+    """100,000 pages, each with the same line of text: one content stream drawn by every page."""
+    pdf = Pdf()
+    content = pdf.stream(b"BT /F1 12 Tf 72 720 Td (A page of the tome) Tj ET")
+    for _ in range(100_000):
+        pdf.page(content, HELVETICA)
+    return pdf.finish()
+
+
 def gallery() -> bytes:
     """Two pages. The first draws a black band across the top 50 points of its
     612 by 792, at once, then places 200 separate images of 16 megapixels each

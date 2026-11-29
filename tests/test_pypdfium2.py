@@ -1,10 +1,11 @@
 """pypdfium2's own API, used through the worker."""
 
 import ctypes
+import gc
 from pathlib import Path
 
 import pytest
-from conftest import RECYCLE_EVERY_CALL, Pdfs
+from conftest import Pdfs
 
 import pdfguard
 
@@ -71,15 +72,54 @@ def test_what_a_lost_worker_held_is_lost_and_the_document_reads_on(pdf: Pdfs) ->
 
 
 def test_a_worker_is_not_recycled_from_under_what_the_caller_holds(pdf: Pdfs) -> None:
-    with pdfguard.open(pdf("report"), limits=RECYCLE_EVERY_CALL) as document:
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(recycle_mib=100)) as document:
         page = document.pdf[0]
+        bitmap = page.render(scale=12)  # 209 MiB, kept in the worker, which is then over the recycle limit
         worker = document.worker_pids
         assert document.text(1) == "Page two of the report"
         assert document.worker_pids == worker
         assert page.get_textpage().get_text_bounded() == "Page one of the report"
-        del page
+        del page, bitmap
         assert document.text(1) == "Page two of the report"
         assert document.worker_pids != worker
+
+
+def test_a_worker_held_past_halfway_to_the_memory_limit_is_recycled(pdf: Pdfs) -> None:
+    # Kept for what the caller holds up to halfway from the recycle limit to the memory limit: 210 MiB.
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=320, recycle_mib=100)) as document:
+        page = document.pdf[0]
+        bitmap = page.render(scale=12)  # 209 MiB, which puts the worker past that
+        worker = document.worker_pids
+        assert document.text(1) == "Page two of the report"
+        assert document.worker_pids != worker
+        with pytest.raises(pdfguard.Stale):
+            bitmap.get_size()
+
+
+def test_memory_exceeded_says_the_worker_was_kept_for_what_the_caller_holds(pdf: Pdfs) -> None:
+    with pdfguard.open(pdf("report"), limits=pdfguard.Limits(memory_mib=320, recycle_mib=100)) as document:
+        page = document.pdf[0]
+        bitmap = page.render(scale=8)  # 93 MiB: past the recycle limit, short of halfway to the memory limit
+        with pytest.raises(pdfguard.MemoryExceeded, match=r"kept past recycle_mib for \d+ objects the caller holds"):
+            page.render(scale=16)
+        del bitmap
+
+
+def test_what_the_caller_drops_into_a_reference_cycle_is_let_go(pdf: Pdfs) -> None:
+    # With the cyclic garbage collector off, only pdfguard's own run of it frees the cycle.
+    gc.disable()
+    try:
+        with pdfguard.open(pdf("report"), limits=pdfguard.Limits(recycle_mib=100)) as document:
+            cycle: list[object] = [
+                document.pdf[0].render(scale=12)
+            ]  # 209 MiB, which puts the worker over the recycle limit
+            cycle.append(cycle)
+            worker = document.worker_pids
+            del cycle
+            assert document.text(1) == "Page two of the report"
+            assert document.worker_pids != worker
+    finally:
+        gc.enable()
 
 
 def test_an_attribute_reads_as_the_worker_has_it_even_set_over_a_method(pdf: Pdfs) -> None:

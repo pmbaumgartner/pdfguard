@@ -113,25 +113,28 @@ worker that is not a `PdfError` brings the traceback it had there, which prints 
 pdfguard.open(path, limits=pdfguard.Limits(timeout_s=5, memory_mib=512))
 ```
 
-| Limit            | Default    | When it is passed                                                               |
-| ---------------- | ---------- | ------------------------------------------------------------------------------- |
-| `timeout_s`      | 10         | The call raises `TimedOut`, and the worker is replaced.                         |
-| `memory_mib`     | 1024       | The call raises `MemoryExceeded`, and the worker is replaced.                   |
-| `recycle_mib`    | half of it | Between calls, the worker is replaced if you hold nothing of it. No call fails. |
-| `max_pixels`     | 16,000,000 | `document.render` gives a smaller bitmap, in the same shape.                    |
-| `max_text_chars` | 1,000,000  | `document.text` raises `TextTooLong`.                                           |
-| `max_result_mib` | 64         | A call on pypdfium2's API raises `ResultTooLarge`. The worker stays.            |
+| Limit            | Default    | When it is passed                                                                                   |
+| ---------------- | ---------- | --------------------------------------------------------------------------------------------------- |
+| `timeout_s`      | 10         | The call raises `TimedOut`, and the worker is replaced. Starting a new one has its own `timeout_s`. |
+| `memory_mib`     | 1024       | The call raises `MemoryExceeded`, and the worker is replaced.                                       |
+| `recycle_mib`    | half of it | Between calls, the worker is replaced. No call fails. Objects you hold of it can delay this.        |
+| `max_pixels`     | 16,000,000 | `document.render` gives a smaller bitmap, in the same shape.                                        |
+| `max_text_chars` | 1,000,000  | `document.text` raises `TextTooLong`.                                                               |
+| `max_result_mib` | 64         | A call on pypdfium2's API raises `ResultTooLarge`. The worker stays.                                |
 
-- The time limit covers one call, from when its worker is free for it to when the last byte of the answer has
-  arrived, including starting a new worker and reopening the document when the call needs them. Time spent
-  waiting for another thread's call on the same worker is not counted.
+- The time limit covers one call, from when its worker is ready for it to when the last byte of the answer has
+  arrived. A call that needs a new worker first gives it a time limit of its own to start and open the document,
+  so it can take twice `timeout_s`, as opening a document does. Time spent waiting for another thread's call on
+  the same worker is not counted.
 - Memory is what the system charges the process with: the physical footprint on macOS, resident plus swapped
   memory on Linux, the commit charge on Windows. Windows itself refuses the worker any memory past the limit. On
   macOS and Linux, memory is sampled every 20 ms, so a worker can pass the limit by what it allocates in that time
   before it is stopped. On Linux, a worker also asks the kernel to end it before any other process if the system
   or its container runs out of memory, which the call sees as `Crashed`.
 - A worker keeps some memory from every page it reads; `recycle_mib` replaces it before a long document creeps
-  up to `memory_mib`. It must be less than `memory_mib`.
+  up to `memory_mib`. It must be less than `memory_mib`. Finding a page far into a long document can take more
+  than `recycle_mib` in any worker, so a worker that replaced one and is over `recycle_mib` after its own first
+  call is kept until it holds halfway from there to `memory_mib`.
 
 `document.worker_pids` are the process IDs of the workers serving the document now, the first worker's first, so
 you can watch them from outside or see when one was replaced. A worker that was lost and not yet replaced has
@@ -174,8 +177,13 @@ Where this differs from pypdfium2 in your own process:
   worker that has opened the document again.
 - Each call has the time limit to itself, so a page read in three calls may take three times `timeout_s`. A
   method call is two: reading the method, then calling it.
-- A worker is not recycled (`recycle_mib`) while you hold objects from it. Let pages go when you are done with
-  them.
+- A worker over `recycle_mib` is kept while you hold objects from it, until it holds halfway from there to
+  `memory_mib`. Then it is replaced between calls, and the objects you held raise `Stale`. If a call runs out of
+  memory first, its `MemoryExceeded` says that the worker was kept for your objects.
+- An object counts as held until Python frees it. A stored exception or traceback keeps the objects its frames
+  used, as IPython's `sys.last_exc` or an error reporter does. Before keeping a worker for your objects,
+  pdfguard runs the garbage collector once, which frees those in reference cycles. Let pages go when you are done
+  with them.
 - `isinstance(page, pypdfium2.PdfPage)` is false. `isinstance(page, pdfguard.Proxy)` is true, and is false of
   anything that was copied. An object you pass in, such as a buffer to save into, reaches the worker as a copy.
 - The document is opened with `init_forms()` called, so that form fields are drawn. Leave closing it to

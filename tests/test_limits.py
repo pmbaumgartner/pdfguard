@@ -11,10 +11,11 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import override
 
 import psutil
 import pytest
-from conftest import RECYCLE_EVERY_CALL, Pdfs
+from conftest import NEW_WORKER_AFTER_OPENING, Pdfs
 
 import pdfguard
 from pdfguard import _document, _process
@@ -114,6 +115,31 @@ def test_a_page_over_the_time_limit_fails_on_time_and_the_rest_reads(pdf: Pdfs) 
         assert time.monotonic() - started < 2
         assert failure.value.index == 0
         assert document.text(1) == "After"
+
+
+class Sleep:
+    """What sleeps `seconds` in the worker as it is unpickled there: a request that takes as long as it is told."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    @override
+    def __reduce__(self) -> tuple[Callable[[float], None], tuple[float]]:
+        return time.sleep, (self.seconds,)
+
+
+@pytest.mark.usefixtures("one_spare")
+def test_a_call_that_needs_a_new_worker_has_the_time_limit_once_the_worker_is_ready(pdf: Pdfs) -> None:
+    limits = pdfguard.Limits(timeout_s=2, recycle_mib=1)  # the next call starts with a new worker
+    with pdfguard.open(pdf("report"), limits=limits) as document:
+        time.sleep(1)  # the next spare started
+        (spare,) = workers() - set(document.worker_pids)
+        psutil.Process(spare).suspend()  # the call's new worker opens the document only once it is resumed
+        threading.Timer(1.2, psutil.Process(spare).resume).start()
+        started = time.monotonic()
+        document.pdf.slept = Sleep(1.2)  # ty: ignore[missing-attribute]
+        assert time.monotonic() - started > 2.4
+        assert document.worker_pids == (spare,)
 
 
 def test_a_request_the_worker_stops_reading_fails_on_time(pdf: Pdfs) -> None:
@@ -282,14 +308,28 @@ def test_the_worker_ends_with_its_parent_while_a_process_forked_from_it_lives_on
 
 
 def test_a_document_given_as_bytes_is_not_counted_twice_against_the_recycle_limit(pdf: Pdfs) -> None:
-    # A worker holds the document once, opened; counted again as the request that brought it, it is recycled
-    # after every call.
+    # A worker holds the document once, opened; counted again as the request that brought it, it would be
+    # recycled.
     data = pdf("report").read_bytes() + b"%" * (128 * 2**20) + b"\n"
     with pdfguard.open(data, limits=pdfguard.Limits(recycle_mib=224)) as document:
         worker = document.worker_pids
         for _ in range(2):
             assert document.text(0) == "Page one of the report"
         assert document.worker_pids == worker
+
+
+def test_a_worker_that_a_new_one_would_hold_as_much_as_is_kept(pdf: Pdfs) -> None:
+    # Loading a page far into a long document has PDFium read every page before it, and keep them: a worker holds
+    # more than 64 MiB once it has loaded one of the last pages, and so would any worker that replaced it.
+    with pdfguard.open(pdf("tome"), limits=pdfguard.Limits(recycle_mib=64)) as document:
+        assert document.text(99_990) == "A page of the tome"
+        first = document.worker_pids
+        document.text(99_991)
+        assert document.worker_pids != first  # recycled, as any worker over the limit is
+        second = document.worker_pids
+        for index in range(99_992, 99_995):
+            document.text(index)
+            assert document.worker_pids == second
 
 
 def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
@@ -462,7 +502,7 @@ def test_a_path_that_never_opens_fails_on_time(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows removes no file that a process has open")
 def test_a_file_gone_before_a_new_worker_opens_it_is_the_usual_error(pdf: Pdfs, tmp_path: Path) -> None:
     file = Path(shutil.copy(pdf("report"), tmp_path))
-    with pdfguard.open(file, limits=RECYCLE_EVERY_CALL) as document:
+    with pdfguard.open(file, limits=NEW_WORKER_AFTER_OPENING) as document:
         file.unlink()
         with pytest.raises(FileNotFoundError):
             document.text(0)
@@ -471,7 +511,7 @@ def test_a_file_gone_before_a_new_worker_opens_it_is_the_usual_error(pdf: Pdfs, 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows changes no file that a process has open")
 def test_a_page_whose_new_worker_cannot_open_the_document_fails_with_its_index(pdf: Pdfs, tmp_path: Path) -> None:
     file = Path(shutil.copy(pdf("report"), tmp_path))
-    with pdfguard.open(file, limits=RECYCLE_EVERY_CALL) as document:
+    with pdfguard.open(file, limits=NEW_WORKER_AFTER_OPENING) as document:
         file.write_bytes(b"%PDF-1.7\nDear reader,\n")
         with pytest.raises(pdfguard.Damaged) as failure:
             document.text(-1)

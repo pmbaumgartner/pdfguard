@@ -4,6 +4,7 @@ objects the caller holds from it, and the proxies that stand for those objects.
 Nothing here imports pypdfium2, so PDFium is never loaded into the calling process.
 """
 
+import gc
 import io
 import math
 import os
@@ -17,7 +18,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any, NamedTuple, override
 
-from pdfguard._errors import PdfError, Stale
+from pdfguard._errors import MemoryExceeded, PdfError, Stale
 from pdfguard._process import WorkerProcess, take_worker
 from pdfguard._wire import CHUNK, READER
 
@@ -35,17 +36,25 @@ class Limits:
     the document first.
 
     `timeout_s` is the longest any one call may take, from when its worker is
-    free for it to when the last byte of its answer has arrived, and
+    ready for it to when the last byte of its answer has arrived, and
     `memory_mib` the most its worker process may hold; a call that passes
-    either fails, and the worker is replaced. A call waiting for another
-    thread's call to end, to have the worker, is not yet counted. Windows refuses the worker any memory past the limit;
+    either fails, and the worker is replaced. A call that needs a new worker
+    first gives it `timeout_s` of its own to start and open the document, so
+    it may take twice as long. A call waiting for another thread's call to
+    end, to have the worker, is not yet counted. Windows refuses the worker any memory past the limit;
     elsewhere memory is sampled, so a worker can pass the limit by what it
     allocates between two samples before it is stopped.
 
     A worker keeps some memory from every page it has read. Between calls, one
     holding more than `recycle_mib` (half of `memory_mib` unless given, and
     less than it) is replaced, so a long document doesn't creep up to the
-    limit. One whose objects the caller still holds is left alone.
+    limit. One whose objects the caller still holds is kept until it holds
+    halfway from its keep limit to `memory_mib`, and then replaced, which
+    makes those objects `Stale`. A worker
+    that replaced one this way and holds more than `recycle_mib` after its
+    own first call, as one does that has looked up a page far into a long
+    document, holds what any new one would: it is kept until it holds halfway
+    from there to `memory_mib`.
 
     `max_pixels` bounds a bitmap from `Document.render`: a render that asks
     for more gets a smaller bitmap of the same shape. `max_text_chars` bounds
@@ -289,6 +298,11 @@ class Slot:
         self.limits = limits
         recycle = limits.recycle_mib
         self._recycle_bytes = (limits.memory_mib // 2 if recycle is None else recycle) * _MIB
+        self._keep_bytes = self._recycle_bytes  # the most the present worker may hold and be kept
+        self._recycled = False  # whether the present worker replaced one that held more than recycle_mib
+        self._first_call_ended = False  # whether the present worker has answered a call, and been looked at since
+        self._swept = False  # whether the garbage collector has been run for the present worker's proxies
+        self._held_for = 0  # the proxies the present worker was last kept for, past its keep limit
         # The most bytes a reply may be: to a call on pypdfium2's API, the result limit; to one on pdfguard's own
         # reader, enough for a page's text, which is bounded by its own limit at 4 bytes a character at most.
         self._pdf_reply_limit = limits.max_result_mib * _MIB
@@ -325,8 +339,8 @@ class Slot:
         slot comes between them. A `PdfError` from the call carries `index`, even one from opening the document
         in a new worker for it."""
         try:
-            deadline = self._deadline()
-            worker = self._ready_worker(deadline)
+            worker = self._ready_worker(self._deadline())
+            deadline = self._deadline()  # the call's own: a new worker, and its opening the document, had theirs
             yield lambda method, *arguments: self._read(worker, deadline, method, *arguments)
         except PdfError as error:
             error.index = index
@@ -335,11 +349,10 @@ class Slot:
     def ask(self, op: str, *arguments: Any) -> Any:
         """What the worker answers to a request on its objects: what a `Proxy` asks."""
         with self._claim():
-            deadline = self._deadline()
             # The worker first: one that died since the last call is replaced, and the request then names objects
             # of a worker that is gone, which raises Stale.
-            worker = self._ready_worker(deadline)
-            return self._request(worker, deadline, (op, *arguments), self._pdf_reply_limit)
+            worker = self._ready_worker(self._deadline())
+            return self._request(worker, self._deadline(), (op, *arguments), self._pdf_reply_limit)
 
     def proxy(self, handle: int, type_name: str) -> Proxy:
         """A `Proxy` for an object the present worker has kept for the caller."""
@@ -370,7 +383,9 @@ class Slot:
         worker = self._resources.worker
         if worker is not None and self._keeps(worker):
             return worker
+        recycled = worker is not None and worker.process.poll() is None  # alive, so it held too much
         self._retire()
+        self._recycled = recycled
         worker = self._resources.worker = take_worker()
         try:
             # A document given as bytes goes apart from the request, and the worker opens what it receives: the
@@ -393,9 +408,31 @@ class Slot:
                 self._dropped.append(handle)
 
     def _keeps(self, worker: WorkerProcess) -> bool:
-        """Whether the present worker serves the next call: it has not exited, and holds no more than the recycle
-        limit, unless the caller holds objects of its."""
-        return worker.process.poll() is None and (worker.footprint <= self._recycle_bytes or self._live_proxies > 0)
+        """Whether the present worker serves the next call: it has not exited, and holds no more than its keep
+        limit. Past that, it is kept while the caller holds objects of its, up to halfway to the memory limit."""
+        if worker.process.poll() is not None:
+            return False
+        if not self._first_call_ended:
+            self._first_call_ended = True
+            if self._recycled and worker.footprint > self._recycle_bytes:
+                # Replacing it again would not help: the next worker would need as much for the same pages. Keep it
+                # until it holds halfway from there to the memory limit, as the default recycle limit is halfway
+                # from nothing.
+                self._keep_bytes = (worker.footprint + self.limits.memory_mib * _MIB) // 2
+        self._held_for = 0
+        if worker.footprint <= self._keep_bytes:
+            return True
+        if self._live_proxies and not self._swept:
+            # A Proxy the caller has let go of may still be in a reference cycle, which only the garbage collector
+            # frees. Run it once for this worker, so that only Proxies still held keep it.
+            self._swept = True
+            gc.collect()
+            self._count_collected()
+        ceiling = (self._keep_bytes + self.limits.memory_mib * _MIB) // 2
+        if self._live_proxies and worker.footprint <= ceiling:
+            self._held_for = self._live_proxies
+            return True
+        return False
 
     def _retire(self) -> None:
         """End the present worker, if it has not ended, and with it every object the caller holds from it. A slot
@@ -408,6 +445,11 @@ class Slot:
         self.generation += 1
         self._live_proxies = 0
         self._dropped.clear()
+        self._keep_bytes = self._recycle_bytes
+        self._recycled = False
+        self._first_call_ended = False
+        self._swept = False
+        self._held_for = 0
 
     def _request(self, worker: WorkerProcess, deadline: float, request: tuple, reply_limit: int) -> Any:
         """What the worker answers to `request`, in at most `reply_limit` bytes: a longer answer raises
@@ -421,11 +463,16 @@ class Slot:
         self._dropped = []
         chunks = (each[start : start + CHUNK] for each in pickler.buffers for start in range(0, len(each), CHUNK))
         messages = [header + buffer.getbuffer(), *chunks]
+        held = self._held_for
         try:
             # The read limit: past the reply limit, and a MiB for the error that says so, the worker is broken.
             reply = worker.request(messages, deadline, self.limits.memory_mib * _MIB, reply_limit + _MIB)
-        except BaseException:
+        except BaseException as error:
             self._retire()  # request() has ended it
+            if isinstance(error, MemoryExceeded) and held:
+                objects = "object" if held == 1 else "objects"
+                kept = f"it had been kept past recycle_mib for {held} {objects} the caller holds from it"
+                raise MemoryExceeded(f"{error}; {kept}") from None
             raise
         answer = _ReplyUnpickler(io.BytesIO(reply), self).load()
         if answer[0] == "ok":
@@ -433,4 +480,11 @@ class Slot:
         _, error, raised_at = answer
         if raised_at is not None:
             error.__cause__ = _WorkerTraceback(raised_at)
-        raise error
+        # The error's traceback holds this frame, and the frame the request and its proxies: if the frame held the
+        # error too, only the cyclic garbage collector, which may not run for the worker's whole life, would let go
+        # of proxies the caller has dropped, and the worker would be kept for them.
+        del answer
+        try:
+            raise error
+        finally:
+            del error
