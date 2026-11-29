@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
-      - run: uv run ruff format --check
-      - run: uv run ruff check
-      - run: uv run ty check
+      # The bench group has Modal, which scripts/ imports, so that ty checks the scripts as it does the package.
+      - run: uv run --group bench ruff format --check
+      - run: uv run --group bench ruff check
+      - run: uv run --group bench ty check

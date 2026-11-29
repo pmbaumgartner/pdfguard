@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Results copied from Modal by scripts/modal_bench.py
+bench-results/
