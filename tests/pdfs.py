@@ -145,14 +145,26 @@ def tome() -> bytes:
 def gallery() -> bytes:
     """Two pages. The first draws a black band across the top 50 points of its
     612 by 792, at once, then places 200 separate images of 16 megapixels each
-    below it, seconds of decoding that needs little memory at any moment. The
-    second is ordinary text."""
+    below it, ten times over, seconds of decoding that needs little memory at
+    any moment. The second is ordinary text."""
     pdf = Pdf()
     samples = zlib.compress(bytes(4000 * 4000))
     entries = b"/Type /XObject /Subtype /Image /Width 4000 /Height 4000 /ColorSpace /DeviceGray /BitsPerComponent 8"
     images = [pdf.stream(samples, entries + b" /Filter /FlateDecode") for _ in range(200)]
     names = b" ".join(b"/I%d %d 0 R" % (i, number) for i, number in enumerate(images))
     draws = b"".join(b"q 28 0 0 28 %d %d cm /I%d Do Q " % (20 + i % 20 * 28, 30 + i // 20 * 30, i) for i in range(200))
-    pdf.page(b"0 g 0 742 612 50 re f " + draws, b"/XObject << %s >>" % names)
+    pdf.page(b"0 g 0 742 612 50 re f " + draws * 10, b"/XObject << %s >>" % names)
     text_page(pdf, "After")
+    return pdf.finish()
+
+
+def mural() -> bytes:
+    """One page of 600 points square, filled by one red image of 10,000 by 10,000 pixels."""
+    pdf = Pdf()
+    compressor = zlib.compressobj()
+    row = b"\xff\x00\x00" * 10_000
+    samples = b"".join(compressor.compress(row) for _ in range(10_000)) + compressor.flush()
+    entries = b"/Type /XObject /Subtype /Image /Width 10000 /Height 10000 /ColorSpace /DeviceRGB /BitsPerComponent 8"
+    image = pdf.stream(samples, entries + b" /Filter /FlateDecode")
+    pdf.page(b"q 600 0 0 600 0 0 cm /I Do Q", b"/XObject << /I %d 0 R >>" % image, box=(600, 600))
     return pdf.finish()

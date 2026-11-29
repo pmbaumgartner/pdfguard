@@ -36,6 +36,13 @@ def test_gray_rows_are_packed_and_top_first(pdf: Pdfs) -> None:
     assert bitmap.to_numpy()[10, 75] == bitmap.to_pil().getpixel((75, 10)) == pixel(75, 10)
 
 
+def test_a_gray_render_of_a_large_color_image_takes_little_memory(pdf: Pdfs) -> None:
+    # PDFium can draw the image in gray as it scales it down, or first copy all 100 megapixels of it to gray.
+    with pdfguard.open(pdf("mural"), limits=pdfguard.Limits(memory_mib=128)) as document:
+        bitmap = document.render(0, long_edge=60)
+    assert 0 < bitmap.data[30 * 60 + 30] < 255  # red, in gray
+
+
 def test_rgb_pixels_are_red_green_blue(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("drawing")) as document:
         bitmap = document.render(0, dpi=72, color="rgb")

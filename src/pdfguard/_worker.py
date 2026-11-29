@@ -47,9 +47,11 @@ from pdfguard._wire import BYTES_PER_PIXEL, CHUNK, FIRST, PDF, PDFIUM, READER, C
 # decoded images while the page is drawn instead of keeping them all until it
 # closes: a page of 400 images peaked at 304 MiB with it and 698 MiB without.
 _RENDER_FLAGS = raw.FPDF_ANNOT | raw.FPDF_RENDER_LIMITEDIMAGECACHE
-# By color: the bitmap format, and the flags that give it.
+# By color: the bitmap format, and the flags that give it. A gray bitmap is drawn in gray without FPDF_GRAYSCALE. That
+# flag would have PDFium copy each image whole, decoded at full size, to make it gray before drawing it, where without
+# it each row is made gray as it is drawn, to within one level of the same pixels.
 _FORMATS = {
-    "gray": (raw.FPDFBitmap_Gray, raw.FPDF_GRAYSCALE),
+    "gray": (raw.FPDFBitmap_Gray, 0),
     "rgb": (raw.FPDFBitmap_BGR, raw.FPDF_REVERSE_BYTE_ORDER),
 }
 _PDFIUM_PACKAGES = {"pypdfium2", "pypdfium2_raw"}
