@@ -147,8 +147,9 @@ request(messages, deadline, memory_bytes, read_limit)
   any exception: kill
 
 _watchdog, every 20 ms while a request is watched
-  if footprint(pid) > memory_bytes or _cap.has_refused(): record MemoryExceeded, kill
-  if now > deadline:                                    record TimedOut, kill
+  if footprint(pid) > memory_bytes:                      record MemoryExceeded, kill
+  if _cap.has_refused():                                 record MemoryExceeded, kill
+  if now > deadline:                                     record TimedOut, kill
                                           # the killed worker closes the pipe, which ends a blocked send or receive
 ```
 

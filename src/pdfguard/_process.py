@@ -23,6 +23,7 @@ from pdfguard._footprint import footprint
 from pdfguard._wire import Channel
 
 _POLL_S = 0.02  # between the watchdog's looks at a busy worker's memory and deadline
+_MIB = 2**20
 # How long a worker's watchdog thread outlasts its last request. A process with no thread of pdfguard's running
 # forks without Python's warning about threads, as one holding only spares or idle documents then does.
 _IDLE_S = 1.0
@@ -121,7 +122,7 @@ class WorkerProcess:
         except subprocess.TimeoutExpired:
             return Crashed("the worker sent a reply that could not be read")
         if self._cap.has_refused():
-            return _memory_exceeded(memory_bytes)  # it died of the memory it was refused
+            return _refused(memory_bytes)  # it died of the memory it was refused
         if status < 0:
             return Crashed(f"the worker was killed by {signal.Signals(-status).name}")
         return Crashed(f"the worker exited with status {status}")
@@ -139,9 +140,12 @@ class WorkerProcess:
     def _passed(self, deadline: float, memory_bytes: int) -> WorkerLost | None:
         """The limit the worker has passed, if any, as the error it raises."""
         self.footprint = footprint(self.process.pid)
+        if self.footprint > memory_bytes:
+            held = self.footprint // _MIB
+            return MemoryExceeded(f"the worker held {held:,} MiB, over the limit of {memory_bytes // _MIB:,} MiB")
         # A worker refused memory may go on without it, and answer with less than was asked.
-        if self.footprint > memory_bytes or self._cap.has_refused():
-            return _memory_exceeded(memory_bytes)
+        if self._cap.has_refused():
+            return _refused(memory_bytes)
         if time.monotonic() > deadline:
             return TimedOut("no answer within the time limit")
         return None
@@ -180,8 +184,8 @@ class WorkerProcess:
         self.process.stdin.close()
 
 
-def _memory_exceeded(memory_bytes: int) -> MemoryExceeded:
-    return MemoryExceeded(f"the worker held more than {memory_bytes // 2**20} MiB")
+def _refused(memory_bytes: int) -> MemoryExceeded:
+    return MemoryExceeded(f"the worker was refused memory past the limit of {memory_bytes // _MIB:,} MiB")
 
 
 _workers: "weakref.WeakSet[WorkerProcess]" = weakref.WeakSet()  # every worker started, until it is collected
