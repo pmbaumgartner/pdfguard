@@ -19,6 +19,15 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv run --python ${{ matrix.python }} pytest
 
+  oldest-dependencies:
+    # The lowest version of each dependency that pyproject.toml allows, on the lowest Python it allows.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: uv run --resolution lowest-direct --python 3.13 pytest
+
   lint:
     runs-on: ubuntu-latest
     steps:

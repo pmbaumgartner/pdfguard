@@ -12,7 +12,7 @@ readable.
 - It runs on macOS, Linux and Windows, and needs Python 3.13 or later.
 
 ```sh
-pip install git+https://github.com/pmbaumgartner/pdfguard
+pip install pdfguard
 ```
 
 ## Reading a document
@@ -238,7 +238,7 @@ raises `OSError`, and the document reads on.
 
 ## Development
 
-[ARCHITECTURE.md](ARCHITECTURE.md) explains how the parts fit together.
+[ARCHITECTURE.md](https://github.com/pmbaumgartner/pdfguard/blob/main/ARCHITECTURE.md) explains how the parts fit together.
 
 ```sh
 uv run pytest
