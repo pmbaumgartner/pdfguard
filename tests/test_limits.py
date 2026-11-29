@@ -296,15 +296,15 @@ def test_the_worker_ends_with_its_parent_while_a_process_forked_from_it_lives_on
         "print(child, *document.worker_pids, flush=True)\n"
         "time.sleep(60)\n"
     )
-    parent = subprocess.Popen([sys.executable, "-c", script, pdf("report")], stdout=subprocess.PIPE, text=True)
-    assert parent.stdout is not None
-    child, worker = map(int, parent.stdout.readline().split())
-    try:
-        parent.kill()
-        parent.wait()
-        assert wait_until(lambda: footprint(worker) == 0, seconds=3)
-    finally:
-        os.kill(child, signal.SIGKILL)
+    with subprocess.Popen([sys.executable, "-c", script, pdf("report")], stdout=subprocess.PIPE, text=True) as parent:
+        assert parent.stdout is not None
+        child, worker = map(int, parent.stdout.readline().split())
+        try:
+            parent.kill()
+            parent.wait()
+            assert wait_until(lambda: footprint(worker) == 0, seconds=3)
+        finally:
+            os.kill(child, signal.SIGKILL)
 
 
 def test_a_document_given_as_bytes_is_not_counted_twice_against_the_recycle_limit(pdf: Pdfs) -> None:
@@ -339,14 +339,14 @@ def test_the_worker_ends_when_its_parent_is_killed_mid_call(pdf: Pdfs) -> None:
         "print(*document.worker_pids, flush=True)\n"
         "document.render(0)\n"
     )
-    parent = subprocess.Popen([sys.executable, "-c", script, pdf("gallery")], stdout=subprocess.PIPE, text=True)
-    assert parent.stdout is not None
-    worker = int(parent.stdout.readline())
-    time.sleep(0.3)  # into the render
-    assert footprint(worker) > 0
-    parent.kill()
-    parent.wait()
-    assert wait_until(lambda: footprint(worker) == 0, seconds=3)
+    with subprocess.Popen([sys.executable, "-c", script, pdf("gallery")], stdout=subprocess.PIPE, text=True) as parent:
+        assert parent.stdout is not None
+        worker = int(parent.stdout.readline())
+        time.sleep(0.3)  # into the render
+        assert footprint(worker) > 0
+        parent.kill()
+        parent.wait()
+        assert wait_until(lambda: footprint(worker) == 0, seconds=3)
 
 
 @pytest.mark.memory_sampled
@@ -407,6 +407,7 @@ def test_closing_a_document_ends_its_worker(pdf: Pdfs) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no os.fork")
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
 def test_a_forked_process_can_neither_read_its_parents_document_nor_close_it(pdf: Pdfs) -> None:
     with pdfguard.open(pdf("drawing")) as document:
         child = os.fork()
