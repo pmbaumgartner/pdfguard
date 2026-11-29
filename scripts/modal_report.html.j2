@@ -1,0 +1,129 @@
+{#- The page modal_report.py writes: every run copied to bench-results/, and the outcomes of each dataset it read. -#}
+{%- macro mark(violations) -%}
+{% if violations == 0 %}<span class="ok">✓ 0</span>{% else %}<span class="bad">✗ {{ violations | number }}</span>{% endif %}
+{%- endmacro -%}
+{%- macro cells(row) -%}
+<td>{{ row.documents | number }}</td>
+<td>{{ percent(row.opened, row.documents) }}</td>
+<td>{{ row.rendered | number }}</td>
+<td>{{ percent(row.rendered, row.tried) }}</td>
+<td>{{ row.lost | number }}</td>
+<td>{% if row.recoveries %}{{ row.recovered }} of {{ row.recoveries }}{% else %}–{% endif %}</td>
+<td>{{ mark(row.violations) }}</td>
+{%- endmacro -%}
+{%- macro heads() -%}
+<th scope="col">PDFs</th>
+<th scope="col">opened</th>
+<th scope="col">pages rendered</th>
+<th scope="col">render ok</th>
+<th scope="col"><abbr title="renders whose worker timed out, ran out of memory or crashed, and was replaced">lost workers</abbr></th>
+<th scope="col"><abbr title="lost renders tried again smaller, with partial=True, that gave a bitmap">recovered</abbr></th>
+<th scope="col">violations</th>
+{%- endmacro -%}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>pdfguard stress benchmark on Modal</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#ffffff, #191919);
+  --raised: light-dark(#f6f6f6, #222222);
+  --rule: light-dark(#e2e2e2, #383838);
+  --text: light-dark(#191919, #efefef);
+  --muted: light-dark(#666666, #9c9c9c);
+  --good: light-dark(#006c10, #0aac23);
+  --serious: light-dark(#b4321f, #f18a59);
+  font: 15px/1.5 system-ui, sans-serif;
+  background: var(--surface);
+  color: var(--text);
+}
+body { max-width: 76rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.15rem; margin: 2.5rem 0 .5rem; }
+p, li { max-width: 70ch; }
+.muted, caption, .note { color: var(--muted); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; margin: 1.5rem 0; }
+.tile { background: var(--raised); border-radius: 8px; padding: .75rem 1rem; }
+.tile b { display: block; font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+.tile > span { color: var(--muted); font-size: .85rem; }
+.ok { color: var(--good); }
+.bad { color: var(--serious); }
+.table-wrapper { overflow: auto; max-inline-size: 100%; }
+table { border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+caption { text-align: start; padding-block-end: .4rem; font-size: .85rem; }
+th, td { padding: .35rem .7rem; border-block-end: 1px solid var(--rule); text-align: end; }
+th:first-child, .text { text-align: start; }
+thead th { font-weight: 600; font-size: .85rem; color: var(--muted); vertical-align: bottom; white-space: normal; }
+tbody th { position: sticky; inset-inline-start: 0; background: var(--surface); font-weight: 600; text-align: start; }
+tbody th small { display: block; font-weight: 400; color: var(--muted); }
+code { font-size: .9em; }
+</style>
+</head>
+<body>
+<h1>pdfguard stress benchmark on Modal</h1>
+<p class="muted">Every page of every PDF in public stress, fuzzing and real-world datasets, read through pdfguard in
+locked-down Modal containers (no network, no Modal access, datasets mounted read-only;
+{{ environment.cpus }} CPUs, kernel {{ environment.kernel }}), so that no hostile file reached a local machine.</p>
+
+<div class="tiles">
+<div class="tile"><b>{{ runs | length | number }}</b><span>runs</span></div>
+<div class="tile"><b>{{ totals.documents | number }}</b><span>PDFs read, each once a run</span></div>
+<div class="tile"><b>{{ totals.rendered | number }}</b><span>pages rendered</span></div>
+<div class="tile"><b>{{ mark(totals.violations) }}</b><span>violations</span></div>
+<div class="tile"><b>{{ totals.containers | number }}</b><span>containers lost</span></div>
+{%- if billing %}
+<div class="tile"><b>${{ "%.2f" | format(billing.metered_cost | float) }}</b><span>metered by Modal this month, ${{ "%.2f" | format(billing.billed_cost | float) }} billed</span></div>
+{%- endif %}
+</div>
+
+<p>A <b>violation</b> is a document breaking one of pdfguard's invariants, the guarantees
+<code>scripts/README.md</code> lists: a call raised something pdfguard does not document, ran past its time limit by
+more than the allowed margin, or returned a wrong bitmap; or a document left a worker, a shared-memory segment or
+PDFium behind in the caller. A <b>lost worker</b> is the documented outcome of a page that times out, runs out of
+memory or crashes PDFium: the call raises, and the next call gets a new worker. Each such page is tried again smaller,
+with <code>partial=True</code>. A <b>lost container</b> is a Modal container that died while reading; its PDFs are
+read again, each in a container of its own.</p>
+
+<h2>Runs</h2>
+<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="runs-caption">
+<table>
+<caption id="runs-caption">Each run: what it read, its limits per call, and its outcomes, each PDF counted once. Cost is
+the coordinator's estimate of worker time.</caption>
+<thead><tr><th scope="col">run</th><th scope="col" class="text">read</th><th scope="col" class="text">limits</th>{{ heads() }}<th scope="col">wall time</th><th scope="col">est. cost</th></tr></thead>
+<tbody>
+{%- for run in runs %}
+<tr><th scope="row">{{ run.id }}</th><td class="text">{{ run.read }}</td><td class="text">{{ run.limits }}</td>{{ cells(run.total) }}<td>{{ "%.0f" | format(run.minutes) }} min</td><td>${{ "%.2f" | format(run.cost_usd) }}</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+{%- for run in runs if run.total.unread %}
+{%- if loop.first %}
+<p class="note">Pages past a document's time budget are not read, and not counted above:
+{%- endif %} {{ run.id }} {{ run.total.unread | number }}{% if loop.last %}.</p>{% else %};{% endif %}
+{%- endfor %}
+
+<h2>By dataset</h2>
+{%- for run in runs %}
+<h3>{{ run.id }}</h3>
+<div class="table-wrapper" tabindex="0" role="region" aria-label="datasets of {{ run.id }}">
+<table>
+<caption>{{ run.id }}, at {{ run.limits }}. A PDF that several datasets hold is read once, and counted in each; the
+run's total, under Runs, counts it once.</caption>
+<thead><tr><th scope="col">dataset</th>{{ heads() }}</tr></thead>
+<tbody>
+{%- for dataset in run.datasets %}
+<tr><th scope="row">{{ dataset.name }}<small>{{ dataset.description }}</small></th>{{ cells(dataset.total) }}</tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+{%- endfor %}
+
+<p class="muted">Generated by <code>scripts/modal_report.py</code>.</p>
+</body>
+</html>

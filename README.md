@@ -243,5 +243,5 @@ raises `OSError`, and the document reads on.
 ```sh
 uv run pytest
 uv run ruff format --check && uv run ruff check && uv run ty check
-uv run scripts/soak.py DIRECTORY_OF_PDFS --jobs 6   # reads every page, reports outcomes and leftovers
+uv run scripts/stress.py DIRECTORY_OF_PDFS   # reads every page, checks what pdfguard guarantees, reports outcomes
 ```

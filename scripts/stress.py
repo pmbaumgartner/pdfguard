@@ -1,14 +1,16 @@
-"""Read every page of a PDF through pdfguard and check the guarantees pdfguard makes, for scripts/modal_bench.py.
+"""Stress pdfguard: read every page of every PDF through it and check the guarantees it makes, here or, for
+scripts/modal_bench.py, in a Modal container.
 
-    uv run --group bench python scripts/modal_soak_core.py PDF... [--long-edge 512] [--timeout-s 10] [--memory-mib 1024]
+    uv run scripts/stress.py DIRECTORY_OR_PDF... [--long-edge 512] [--timeout-s 10] [--memory-mib 1024] [--spare-workers 0]
 
-Prints one JSON row for each document, then a summary of them all. Nothing here imports Modal: the checks are the
-same on a laptop as in a Modal container.
+Reads each PDF given, and every *.pdf under each directory given. Prints one JSON row for each document, then, on
+standard error, a summary of them all, in which each file or directory given is a dataset. Nothing here imports
+Modal: the checks are the same on a laptop as in a Modal container.
 
 Each document is opened, its outline read through pypdfium2's own API, and then each page rendered and its text
 read, each in its own call. A render that loses its worker (`WorkerLost`) is tried again smaller, with
 `partial=True`, to see what can be recovered. A document is given up after `give_up_after` pages in a row whose
-render and text both failed, or once it has taken `doc_budget_s`.
+render and text both failed, or once it has taken its time budget, `doc_budget_s`.
 
 An invariant is a guarantee of pdfguard's that a document broke; a document that cannot be read is not one. The
 invariants: no call raises anything but `PdfError` or `OSError` (`unexpected_exception`); no call ends more than
@@ -28,7 +30,7 @@ import sys
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -46,12 +48,14 @@ MAX_FAILURES = 50  # failed calls kept for each document; all are counted
 SLOWEST = 5  # slowest calls kept for each document
 _END = object()
 _GONE = (psutil.NoSuchProcess, psutil.ZombieProcess)  # a child that exited while it was looked at
+# The errors of a call whose worker was lost, by name, as rows have them.
+WORKER_LOST = tuple(error.__name__ for error in (pdfguard.TimedOut, pdfguard.MemoryExceeded, pdfguard.Crashed))
 
 
 @dataclass(frozen=True)
 class Config:
-    timeout_s: float = 10.0
-    memory_mib: int = 1024
+    timeout_s: float = pdfguard.Limits.timeout_s
+    memory_mib: int = pdfguard.Limits.memory_mib
     long_edge: int = 512
     fallback_long_edge: int = 256
     give_up_after: int = 20  # pages in a row whose render and text both failed
@@ -211,7 +215,7 @@ class _Document:
         }
 
 
-def soak_document(path: Path, config: Config) -> dict[str, Any]:
+def stress_document(path: Path, config: Config) -> dict[str, Any]:
     """Read every page of the PDF at `path`, and check what pdfguard guarantees; the document's row."""
     began = time.perf_counter()
     shm_before = shm_segments()
@@ -286,36 +290,45 @@ PAGE_COUNTS = ("render_ok", "text_ok", "given_up", "unread_budget")
 
 
 def violations(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One row for each invariant a document broke, and for each document a container failure lost."""
+    """One row for each invariant a document broke, and for each document that a lost container left unread."""
     out = []
     for row in rows:
-        where = {key: row.get(key) for key in ("corpus", "batch", "category", "member", "sha256", "bytes")}
+        where = {key: row.get(key) for key in ("datasets", "member", "sha256", "bytes")}
         out.extend({**where, **invariant} for invariant in row.get("invariants", ()))
         if row.get("container_error"):
-            out.append({**where, "name": "container_failure", "detail": row["container_error"]})
+            out.append({**where, "name": "container_lost", "detail": row["container_error"]})
     return out
 
 
+def why_failed(row: dict[str, Any]) -> set[str]:
+    """Why a document failed, from its row: each limit it lost a worker to, each invariant it broke, and the loss of
+    the container that read it; empty for a document that did none of these."""
+    pages = row.get("pages") or {}
+    lost = {*pages.get("render_errors", {}), *pages.get("text_errors", {}), row.get("doc_status")}
+    lost |= {failure["error"] for failure in row.get("failures", [])}
+    why = {name for name in lost if name in WORKER_LOST} | {
+        invariant["name"] for invariant in row.get("invariants", [])
+    }
+    return why | ({"container_lost"} if row.get("container_error") else set())
+
+
 def summarize(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Totals over the rows, and by corpus, batch and category."""
+    """Totals over the rows, each a PDF read once, and by dataset: a PDF counts in every one of its `datasets`."""
     rows = list(rows)
-    groups: dict[str, dict[str, dict[str, Any]]] = {"corpus": {}, "batch": {}, "category": {}}
+    by_dataset: dict[str, dict[str, Any]] = {}
     total = _tally()
     slowest_docs, slowest_pages, reproducers = [], [], []
     for row in rows:
         _add(total, row)
-        for key, group in groups.items():
-            name = str(row.get(key)) if key != "batch" else f"{row.get('corpus')}/{row.get('batch')}"
-            _add(group.setdefault(name, _tally()), row)
+        for name in row.get("datasets", ()):
+            _add(by_dataset.setdefault(name, _tally()), row)
         slowest_docs.append((row.get("seconds") or 0, row.get("member"), row.get("pages_total")))
         slowest_pages.extend((page["seconds"], row.get("member"), page) for page in row.get("slowest_pages", ()))
         if row.get("invariants") or row.get("container_error") or row.get("doc_status") == "Crashed":
-            reproducers.append({key: row.get(key) for key in ("member", "sha256", "bytes", "doc_status")})
+            reproducers.append({key: row.get(key) for key in ("datasets", "member", "sha256", "bytes", "doc_status")})
     return {
         "total": _done(total),
-        "by_corpus": {name: _done(tally) for name, tally in sorted(groups["corpus"].items())},
-        "by_batch": {name: _done(tally) for name, tally in sorted(groups["batch"].items())},
-        "by_category": {name: _done(tally) for name, tally in sorted(groups["category"].items())},
+        "by_dataset": {name: _done(tally) for name, tally in sorted(by_dataset.items())},
         "invariants": dict(Counter(violation["name"] for violation in violations(rows))),
         "slowest_documents": [
             {"seconds": seconds, "member": member, "pages": pages}
@@ -340,8 +353,7 @@ def _tally() -> dict[str, Any]:
         "outline_errors": Counter(),
         "outline_capped": 0,
         "invariants": 0,
-        "container_failures": 0,
-        "isolated": 0,
+        "containers_lost": 0,
         "budget_exhausted": 0,
         "seconds": 0.0,
     }
@@ -361,8 +373,7 @@ def _add(tally: dict[str, Any], row: dict[str, Any]) -> None:
         tally["outline_errors"][outline["error"]] += 1
     tally["outline_capped"] += bool(outline.get("capped"))
     tally["invariants"] += len(row.get("invariants", ()))
-    tally["container_failures"] += bool(row.get("container_error"))
-    tally["isolated"] += bool(row.get("isolated"))
+    tally["containers_lost"] += bool(row.get("container_error"))
     tally["budget_exhausted"] += bool(pages.get("unread_budget"))
     tally["seconds"] += row.get("seconds") or 0.0
 
@@ -379,60 +390,20 @@ def _done(tally: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def markdown(summary: dict[str, Any]) -> str:
-    """Tables of a run's summary, in Markdown."""
-
-    def percent(value: float | None) -> str:
-        return "-" if value is None else f"{100 * value:.2f}%"
-
-    def errors(counts: dict[str, int]) -> str:
-        return (
-            ", ".join(f"{name} {count:,}" for name, count in sorted(counts.items(), key=lambda each: -each[1])) or "-"
-        )
-
-    def table(title: str, groups: dict[str, dict[str, Any]]) -> list[str]:
-        lines = [
-            f"| {title} | documents | not opened | pages | render ok | text ok | given up | recovered | invariants |",
-            "|---|--:|--:|--:|--:|--:|--:|--:|--:|",
-        ]
-        for name, group in groups.items():
-            unopened = group["documents"] - group["doc_status"].get("read", 0)
-            lines.append(
-                f"| {name} | {group['documents']:,} | {unopened:,} | {group['pages_total']:,} | "
-                f"{percent(group['render_ok_rate'])} | {percent(group['text_ok_rate'])} | "
-                f"{group['given_up'] + group['unread_budget']:,} | {percent(group['recovery_rate'])} | "
-                f"{group['invariants'] + group['container_failures']:,} |"
-            )
-        return lines
-
-    total = summary["total"]
-    out = table("all", {"all": total})
-    out += ["", *table("batch", summary["by_batch"])]
-    worst = sorted(summary["by_category"].items(), key=lambda each: -sum(each[1]["render_errors"].values()))[:15]
-    out += ["", *table("category (most render errors)", dict(worst))]
-    out += [
-        "",
-        "| outcome | counts |",
-        "|---|---|",
-        f"| documents not opened | {errors({k: v for k, v in total['doc_status'].items() if k != 'read'})} |",
-        f"| render errors | {errors(total['render_errors'])} |",
-        f"| after a lost render | {errors(total['recovery'])} |",
-        f"| text errors | {errors(total['text_errors'])} |",
-        f"| outline errors | {errors(total['outline_errors'])} (capped: {total['outline_capped']}) |",
-        f"| invariants | {errors(summary['invariants'])} |",
-    ]
-    out += ["", "| slowest documents | pages | seconds |", "|---|--:|--:|"]
-    out += [f"| {doc['member']} | {doc['pages']} | {doc['seconds']:.0f} |" for doc in summary["slowest_documents"][:10]]
-    return "\n".join(out)
+def pdfs(inputs: Iterable[Path]) -> Iterator[tuple[Path, Path]]:
+    """Each PDF given, and every *.pdf under each directory given, in order, each with what was given."""
+    for item in inputs:
+        for path in sorted(item.rglob("*.pdf")) if item.is_dir() else (item,):
+            yield item, path
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("pdfs", nargs="+", type=Path, metavar="PDF")
+    parser.add_argument("inputs", nargs="+", type=Path, metavar="DIRECTORY_OR_PDF")
     parser.add_argument("--long-edge", type=int, default=Config.long_edge)
     parser.add_argument("--timeout-s", type=float, default=Config.timeout_s)
     parser.add_argument("--memory-mib", type=int, default=Config.memory_mib)
-    parser.add_argument("--spare-workers", type=int, default=0)
+    parser.add_argument("--spare-workers", type=int, default=Config.spare_workers)
     args = parser.parse_args()
     config = Config(
         timeout_s=args.timeout_s, memory_mib=args.memory_mib, long_edge=args.long_edge, spare_workers=args.spare_workers
@@ -440,9 +411,9 @@ def main() -> None:
     pdfguard.set_spare_workers(config.spare_workers)
     memory = Memory()
     rows = []
-    for path in args.pdfs:
-        row = {"corpus": "local", "batch": None, "category": path.parent.name, "member": str(path)}
-        row.update(soak_document(path, config))
+    for given, path in pdfs(args.inputs):
+        row = {"datasets": [str(given)], "member": str(path)}  # each file or directory given is a dataset
+        row.update(stress_document(path, config))
         memory.sample()
         rows.append(row)
         print(json.dumps(row), flush=True)

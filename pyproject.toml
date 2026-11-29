@@ -61,6 +61,7 @@ markers = [
 
 [dependency-groups]
 bench = [
+    "jinja2>=3.1",
     "modal>=1.6.4",
     "psutil>=7",
 ]
