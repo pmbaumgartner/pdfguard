@@ -241,6 +241,25 @@ none is a SIGBUS in the process that made it, the caller's own when it whitens t
 page is taken with `posix_fallocate` before the segment is touched: a full `/dev/shm` raises `OSError` from
 `render`, and the document reads on.
 
+### What an image costs
+
+PDFium usually decodes an image while it draws it, one row at a time. A large image then costs little more memory
+than the bitmap it is drawn into. Two things make PDFium keep a whole decoded copy instead:
+
+- `FPDF_GRAYSCALE` copies each image to turn it gray before drawing it. The worker leaves it out: drawing into a
+  gray bitmap gives gray anyway (`_FORMATS` in `_worker.py`).
+- The page's image cache keeps a copy of each image that decodes to less than 60,000,000 bytes. Larger images are
+  not cached. `FPDF_RENDER_LIMITEDIMAGECACHE` trims the cache to 100 MiB while the page is drawn, so a render
+  holds about that much at most. Without the flag, the cache grows with every such image on the page.
+
+The worker closes the page after each render, and that frees the cache. The allocator may keep the freed memory to
+reuse, so it still counts in the worker's footprint. That is one reason a worker can pass `recycle_mib` and be
+replaced.
+
+PDFium can decode a JPEG at 1/2, 1/4 or 1/8 of its size when the output is that much smaller. It does so only if
+the JPEG's width and height are whole multiples of its block size, usually 8 or 16 pixels. Any other JPEG is
+decoded at full size. Streamed row by row, that costs time rather than memory, and `timeout_s` bounds it.
+
 ## Proxies and handles
 
 `document.text` and `document.render` give values that are copied to the calling process. `document.pdf` gives the

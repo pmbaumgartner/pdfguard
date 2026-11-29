@@ -190,6 +190,13 @@ Where this differs from pypdfium2 in your own process:
   `document.close()`.
 - A bitmap is quicker through `document.render`, which draws into shared memory, than through `page.render()`,
   whose bitmap stays in the worker until `.to_pil()` or `.to_numpy()` copies it back through a pipe.
+- `page.render()` keeps a copy of each image smaller than 60 MB that it draws, until the page is closed, so a page
+  of many such images holds a copy of every one. Pass `limit_image_cache=True` to keep this to about 100 MiB, as
+  `document.render` does.
+- `PdfImage.get_bitmap()` decodes the whole image, at the size its data holds. That can be far larger than the
+  size the PDF gives, which is what `get_px_size()` returns: PDFium believes a JPEG's own header. To get a JPEG or
+  JPEG 2000 image out, `PdfImage.extract("name")` writes its own bytes to `name.jpg` or `name.jp2`
+  without decoding them. Other images it decodes as `get_bitmap()` does.
 
 ## Many small documents, or a few long ones
 
