@@ -380,7 +380,7 @@ async def run_benchmark(
         temporary.rename(path)
         (pending_dir / f"{key}.json").unlink(missing_ok=True)
 
-    def function_for(task: dict[str, Any]) -> modal.Function:
+    def function_for(task: dict[str, Any]) -> modal.Function[..., dict[str, Any], dict[str, Any]]:
         """The function that reads a task, by its kind: `shard`, PDFs of a shard; `large`, the one PDF of a shard
         over LARGE_BYTES, given longer; `isolated`, one PDF of a task whose container was lost, in a container of
         its own. With `single_use`, every task has a container of its own."""

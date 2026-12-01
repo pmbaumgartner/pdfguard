@@ -85,7 +85,7 @@ class _Reader:
     def __init__(self, objects: dict[int, Any]) -> None:
         self._objects = objects
 
-    def open(self, source: str | ctypes.Array, password: str | None) -> None:
+    def open(self, source: str | ctypes.Array[ctypes.c_char], password: str | None) -> None:
         """Open the document, a file's path or the document itself, to be kept under the handle PDF. PDFium reads
         the document in place, from the memory it was received into."""
         if isinstance(source, str):
@@ -195,7 +195,7 @@ _OPERATIONS: dict[str, Callable[..., Any]] = {
 class _RequestUnpickler(pickle.Unpickler):
     """Unpickles a request: a handle comes out as the object kept under it, and a buffer's place as the buffer."""
 
-    def __init__(self, file: io.BytesIO, objects: dict[int, Any], buffers: list[ctypes.Array]) -> None:
+    def __init__(self, file: io.BytesIO, objects: dict[int, Any], buffers: list[ctypes.Array[ctypes.c_char]]) -> None:
         super().__init__(file)
         self._objects = objects
         self._buffers = buffers
@@ -205,7 +205,7 @@ class _RequestUnpickler(pickle.Unpickler):
         return self._buffers[pid[1]] if isinstance(pid, tuple) else self._objects[pid]
 
 
-def _receive(channel: Channel, size: int) -> ctypes.Array:
+def _receive(channel: Channel, size: int) -> ctypes.Array[ctypes.c_char]:
     """A buffer of `size` bytes that follows a request, gathered from its messages into memory taken once."""
     buffer = (ctypes.c_char * size)()
     with memoryview(buffer) as view:

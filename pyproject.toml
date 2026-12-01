@@ -50,6 +50,8 @@ python-platform = "all"
 [tool.ty.rules]
 # A misspelled override, such as a pickler's persistent_id, is never called and raises nothing.
 missing-override-decorator = "error"
+# A bare generic, such as Array or tuple, says nothing about what it holds.
+missing-type-argument = "error"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -71,5 +73,5 @@ dev = [
     "psutil>=7",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
-    "ty>=0.0.112",
+    "ty>=1.0.0",
 ]

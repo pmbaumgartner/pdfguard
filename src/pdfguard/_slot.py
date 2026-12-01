@@ -451,7 +451,7 @@ class Slot:
         self._swept = False
         self._held_for = 0
 
-    def _request(self, worker: WorkerProcess, deadline: float, request: tuple, reply_limit: int) -> Any:
+    def _request(self, worker: WorkerProcess, deadline: float, request: tuple[Any, ...], reply_limit: int) -> Any:
         """What the worker answers to `request`, in at most `reply_limit` bytes: a longer answer raises
         `ResultTooLarge`."""
         buffer = io.BytesIO()
