@@ -165,7 +165,7 @@ DATASETS: dict[str, Dataset] = {
     ),
     "fuzz-poppler": _oss_fuzz("poppler", "poppler_pdf_fuzzer", 231_224_223, "wE9pOh5Ss2WNSP3MGdeWuw=="),
     "fuzz-mupdf": _oss_fuzz("mupdf", "mupdf_pdf_fuzzer", 202_455_622, "gUUJxUWRcYPet71QwnPmhA=="),
-    "fuzz-xpdf": _oss_fuzz("xpdf", "xpdf_fuzz_pdfload", 163_423_726, "kv3FZ3xT4qXfi7i8AyVlCQ=="),
+    "fuzz-xpdf": _oss_fuzz("xpdf", "xpdf_fuzz_pdfload", 167_965_867, "r4Mj/VtIUcEN0o8WgAqmqA=="),
     **{
         name: _oss_fuzz(project, fuzzer, size, md5)
         for name, project, fuzzer, size, md5 in (
